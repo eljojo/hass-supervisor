@@ -73,6 +73,10 @@ COPY rootfs /
 
 FROM supervisor-base
 
+# Fork: the version file this Supervisor reads, see URL_HASSIO_VERSION
+ARG SUPERVISOR_VERSION_URL=""
+ENV SUPERVISOR_VERSION_URL=${SUPERVISOR_VERSION_URL}
+
 # Copy everything from the build stage as a single layer
 # hadolint ignore=DL3067
 COPY --from=supervisor-build / /

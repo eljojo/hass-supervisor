@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from ipaddress import IPv4Network, IPv6Network
+import os
 from pathlib import Path, PurePath
 from sys import version_info as systemversion
 from typing import TYPE_CHECKING, Any, NotRequired, Self, TypedDict
@@ -31,7 +32,12 @@ SUPERVISOR_DOCKER_NAME: str = f"{DOCKER_PREFIX}_supervisor"
 URL_HASSIO_APPS = "https://github.com/home-assistant/apps"
 URL_HASSIO_APPS_LEGACY = "https://github.com/home-assistant/addons"
 URL_HASSIO_APPARMOR = "https://version.home-assistant.io/apparmor_{channel}.txt"
-URL_HASSIO_VERSION = "https://version.home-assistant.io/{channel}.json"
+# Fork: a build can point the Supervisor at its own version file, which names the images it
+# installs and updates to; without it, the official one.
+URL_HASSIO_VERSION = (
+    os.environ.get("SUPERVISOR_VERSION_URL")
+    or "https://version.home-assistant.io/{channel}.json"
+)
 
 SUPERVISOR_DATA = Path("/data")
 
