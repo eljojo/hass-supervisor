@@ -1655,6 +1655,16 @@ class DiscoveryError(HassioError):
     """Discovery Errors."""
 
 
+class SandboxError(APIError):
+    """Sandbox error: a request core made that the Supervisor refuses."""
+
+
+class SandboxNotFound(SandboxError):
+    """Sandbox or sandboxed installation not found."""
+
+    status = 404
+
+
 class ServicesError(HassioError):
     """Services Errors."""
 

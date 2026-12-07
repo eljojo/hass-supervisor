@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from .os.manager import OSManager
     from .plugins.manager import PluginManager
     from .resolution.module import ResolutionManager
+    from .sandboxes import Sandboxes
     from .security.module import Security
     from .services import ServiceManager
     from .store import StoreManager
@@ -99,6 +100,7 @@ class CoreSys:
         self._scheduler: Scheduler | None = None
         self._store: StoreManager | None = None
         self._discovery: Discovery | None = None
+        self._sandboxes: Sandboxes | None = None
         self._hardware: HardwareManager | None = None
         self._plugins: PluginManager | None = None
         self._resolution: ResolutionManager | None = None
@@ -440,6 +442,20 @@ class CoreSys:
         if self._discovery:
             raise RuntimeError("Discovery already set!")
         self._discovery = value
+
+    @property
+    def sandboxes(self) -> Sandboxes:
+        """Return the sandbox manager."""
+        if self._sandboxes is None:
+            raise RuntimeError("Sandboxes not set!")
+        return self._sandboxes
+
+    @sandboxes.setter
+    def sandboxes(self, value: Sandboxes) -> None:
+        """Set the sandbox manager."""
+        if self._sandboxes:
+            raise RuntimeError("Sandboxes already set!")
+        self._sandboxes = value
 
     @property
     def dbus(self) -> DBusManager:
@@ -866,6 +882,11 @@ class CoreSysAttributes:
     def sys_discovery(self) -> Discovery:
         """Return ServiceManager object."""
         return self.coresys.discovery
+
+    @property
+    def sys_sandboxes(self) -> Sandboxes:
+        """Return the sandbox manager."""
+        return self.coresys.sandboxes
 
     @property
     def sys_dbus(self) -> DBusManager:

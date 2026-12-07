@@ -38,6 +38,8 @@ BUILD_CACHE_TYPE_CACHE_MOUNT = "exec.cachemount"
 class Capabilities(StrEnum):
     """Linux Capabilities."""
 
+    # Every capability, for cap_drop
+    ALL = "ALL"
     AUDIT_WRITE = "AUDIT_WRITE"
     BPF = "BPF"
     CHECKPOINT_RESTORE = "CHECKPOINT_RESTORE"

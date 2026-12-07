@@ -673,6 +673,7 @@ async def coresys(
     coresys_obj._apps.data.save_data = AsyncMock()
     coresys_obj._store.save_data = AsyncMock()
     coresys_obj._mounts.save_data = AsyncMock()
+    coresys_obj._sandboxes.save_data = AsyncMock()
 
     # Without an installed version the multicast plugin defaults to disabled
     coresys_obj.plugins.multicast._data[ATTR_ENABLED] = True

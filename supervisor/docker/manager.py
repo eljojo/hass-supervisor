@@ -377,6 +377,10 @@ class DockerAPI(CoreSysAttributes):
         command: list[str] | None = None,
         networking_config: dict[str, Any] | None = None,
         working_dir: PurePath | None = None,
+        user: str | None = None,
+        read_only: bool = False,
+        pids_limit: int | None = None,
+        memory: int | None = None,
     ) -> JSONObject:
         """Map kwargs to create container config.
 
@@ -416,6 +420,16 @@ class DockerAPI(CoreSysAttributes):
             host_config["UtsMode"] = uts_mode
         if ulimits:
             host_config["Ulimits"] = [limit.to_dict() for limit in ulimits]
+        # The confinement sandboxes add
+        host_config |= {
+            key: value
+            for key, value in (
+                ("ReadonlyRootfs", read_only or None),
+                ("PidsLimit", pids_limit),
+                ("Memory", memory),
+            )
+            if value is not None
+        }
 
         # Full container config
         config: dict[str, Any] = {
@@ -443,6 +457,8 @@ class DockerAPI(CoreSysAttributes):
             config["NetworkingConfig"] = networking_config
         if working_dir:
             config["WorkingDir"] = working_dir.as_posix()
+        if user:
+            config["User"] = user
 
         # Set up networking
         if dns:

@@ -1,0 +1,71 @@
+"""Validate the sandbox record and core's requests."""
+
+import voluptuous as vol
+
+from .const import (
+    ATTR_DOMAIN,
+    ATTR_GRANTS,
+    ATTR_ID,
+    ATTR_INSTALLATION_ID,
+    ATTR_INSTALLATIONS,
+    ATTR_LAN_ALLOW,
+    ATTR_NAME,
+    ATTR_NETWORK,
+    ATTR_SANDBOX,
+    ATTR_SANDBOXES,
+    ATTR_SOURCE,
+    ATTR_VERSION,
+    GRANT_LOCATION,
+    NETWORK_NONE,
+    SOURCE_CORE,
+)
+
+# The same patterns core applies when it reads the record. A sandbox ID names a container
+# and folders, so it never holds a dot or a slash.
+RE_DOMAIN = r"^[a-z0-9_]{1,64}$"
+RE_INSTALLATION_ID = r"^[a-f0-9]{12,32}$"
+RE_SANDBOX_ID = r"^[a-z0-9_-]{1,32}$"
+
+GRANTS = [GRANT_LOCATION]
+NETWORKS = [NETWORK_NONE]
+SOURCES = [SOURCE_CORE]
+
+SCHEMA_INSTALLATION = vol.Schema(
+    {
+        vol.Required(ATTR_INSTALLATION_ID): vol.Match(RE_INSTALLATION_ID),
+        vol.Required(ATTR_DOMAIN): vol.Match(RE_DOMAIN),
+        vol.Required(ATTR_NAME): vol.All(str, vol.Length(min=1, max=100)),
+        vol.Required(ATTR_VERSION): vol.All(str, vol.Length(max=50)),
+        vol.Optional(ATTR_GRANTS, default=list): [vol.In(GRANTS)],
+        vol.Required(ATTR_SOURCE): vol.In(SOURCES),
+    },
+    extra=vol.REMOVE_EXTRA,
+)
+
+SCHEMA_SANDBOX = vol.Schema(
+    {
+        vol.Required(ATTR_ID): vol.Match(RE_SANDBOX_ID),
+        vol.Required(ATTR_NETWORK): vol.In(NETWORKS),
+        vol.Optional(ATTR_LAN_ALLOW, default=list): vol.All([str], vol.Length(max=0)),
+        vol.Optional(ATTR_INSTALLATIONS, default=list): [vol.Match(RE_INSTALLATION_ID)],
+    },
+    extra=vol.REMOVE_EXTRA,
+)
+
+SCHEMA_SANDBOX_RECORD = vol.Schema(
+    {
+        vol.Optional(ATTR_SANDBOXES, default=list): [SCHEMA_SANDBOX],
+        vol.Optional(ATTR_INSTALLATIONS, default=list): [SCHEMA_INSTALLATION],
+    },
+    extra=vol.REMOVE_EXTRA,
+)
+
+SCHEMA_INSTALL = vol.Schema(
+    {
+        vol.Required(ATTR_DOMAIN): vol.Match(RE_DOMAIN),
+        vol.Optional(ATTR_NAME): vol.All(str, vol.Length(min=1, max=100)),
+        vol.Required(ATTR_SANDBOX): vol.Match(RE_SANDBOX_ID),
+        vol.Optional(ATTR_NETWORK, default=NETWORK_NONE): vol.In(NETWORKS),
+        vol.Optional(ATTR_GRANTS, default=list): [vol.In(GRANTS)],
+    }
+)

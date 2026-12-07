@@ -171,6 +171,9 @@ class Core(CoreSysAttributes):
             self.sys_plugins.load(),
             # Load Home Assistant
             self.sys_homeassistant.load(),
+            # Sandboxes run core's image, so after core is known; start order with core
+            # does not matter, each guest retries until core answers
+            self.sys_sandboxes.load(),
             # Load CPU/Arch
             self.sys_arch.load(),
             # Load Stores

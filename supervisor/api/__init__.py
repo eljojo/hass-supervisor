@@ -54,6 +54,7 @@ from .plugins import APIPlugin
 from .proxy import APIProxy
 from .resolution import APIResolution
 from .root import APIRoot
+from .sandboxes import APISandboxes
 from .security import APISecurity
 from .services import APIServices
 from .sockets import SocketRegistry
@@ -162,6 +163,7 @@ class RestAPI(CoreSysAttributes):
             self._register_proxy(app)
             self._register_resolution(app)
             self._register_root(app)
+            self._register_sandboxes(app)
             self._register_security(app)
             self._register_services(app)
             self._register_store(app)
@@ -510,6 +512,23 @@ class RestAPI(CoreSysAttributes):
             app.add_routes(
                 [web.get("/supervisor/available_updates", api_root.available_updates)]
             )
+
+    def _register_sandboxes(self, app: web.Application) -> None:
+        """Register sandbox functions."""
+        api_sandboxes = APISandboxes()
+        api_sandboxes.coresys = self.coresys
+
+        app.add_routes(
+            [
+                web.get("/sandboxes", api_sandboxes.info),
+                web.post("/sandboxes/installations", api_sandboxes.install),
+                web.delete(
+                    "/sandboxes/installations/{installation}", api_sandboxes.remove
+                ),
+                web.post("/sandboxes/{sandbox}/start", api_sandboxes.start),
+                web.post("/sandboxes/{sandbox}/stop", api_sandboxes.stop),
+            ]
+        )
 
     def _register_resolution(self, app: web.Application) -> None:
         """Register info functions."""

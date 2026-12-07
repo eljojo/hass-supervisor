@@ -44,6 +44,7 @@ from .mounts.manager import MountManager
 from .os.manager import OSManager
 from .plugins.manager import PluginManager
 from .resolution.module import ResolutionManager
+from .sandboxes import Sandboxes
 from .security.module import Security
 from .services import ServiceManager
 from .store import StoreManager
@@ -89,6 +90,7 @@ async def initialize_coresys() -> CoreSys:
     coresys.services = await ServiceManager(coresys).load_config()
     coresys.store = await StoreManager(coresys).load_config()
     coresys.discovery = await Discovery(coresys).load_config()
+    coresys.sandboxes = await Sandboxes(coresys).load_config()
     coresys.dbus = DBusManager(coresys)
     coresys.os = OSManager(coresys)
     coresys.scheduler = Scheduler(coresys)

@@ -12,6 +12,13 @@ from ..hardware.const import PolicyGroup
 from ..homeassistant.const import LANDINGPAGE, LANDINGPAGE_TYPE
 from ..jobs.const import JobConcurrency
 from ..jobs.decorator import Job
+from ..sandboxes.const import (
+    ENV_CORE_SANDBOX_ROOT,
+    NETWORK_DIR,
+    PATH_CORE_SANDBOX,
+    SANDBOX_DATA,
+    SOCK_DIR,
+)
 from .const import (
     ENV_CORE_API_SOCKET,
     ENV_DUPLICATE_LOG_FILE,
@@ -108,6 +115,28 @@ class DockerHomeAssistant(DockerInterface):
         )
 
     @property
+    def _sandbox_mounts(self) -> list[DockerMount]:
+        """Return the sandbox folder: the record read-only, sockets and grants writable."""
+        root = self.sys_config.path_extern_supervisor / SANDBOX_DATA
+        return [
+            DockerMount(
+                type=MountType.BIND,
+                source=root.as_posix(),
+                target=PATH_CORE_SANDBOX.as_posix(),
+                read_only=True,
+            ),
+            *(
+                DockerMount(
+                    type=MountType.BIND,
+                    source=(root / folder).as_posix(),
+                    target=(PATH_CORE_SANDBOX / folder).as_posix(),
+                    read_only=False,
+                )
+                for folder in (SOCK_DIR, NETWORK_DIR)
+            ),
+        ]
+
+    @property
     def mounts(self) -> list[DockerMount]:
         """Return mounts for container."""
         mounts = [
@@ -171,6 +200,7 @@ class DockerHomeAssistant(DockerInterface):
                         target="/etc/asound.conf",
                         read_only=True,
                     ),
+                    *self._sandbox_mounts,
                 ]
             )
 
@@ -216,6 +246,8 @@ class DockerHomeAssistant(DockerInterface):
         }
         if restore_job_id:
             environment[ENV_RESTORE_JOB_ID] = restore_job_id
+        if self.sys_homeassistant.version != LANDINGPAGE:
+            environment[ENV_CORE_SANDBOX_ROOT] = PATH_CORE_SANDBOX.as_posix()
         if self.sys_homeassistant.api.supports_unix_socket:
             environment[ENV_CORE_API_SOCKET] = (
                 PATH_RUN_CORE / SOCKET_NAME_CORE

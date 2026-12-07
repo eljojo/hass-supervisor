@@ -1,0 +1,169 @@
+"""Test the sandbox manager and its guests."""
+
+import json
+from pathlib import Path
+from unittest.mock import ANY, patch
+
+from aiodocker.containers import DockerContainer
+from awesomeversion import AwesomeVersion
+import pytest
+
+from supervisor.coresys import CoreSys
+from supervisor.docker.const import Capabilities, DockerMount, MountType
+from supervisor.docker.manager import DockerAPI
+from supervisor.docker.sandbox import DockerSandbox
+from supervisor.exceptions import SandboxError, SandboxNotFound
+from supervisor.homeassistant.const import LANDINGPAGE
+from supervisor.sandboxes import Sandboxes
+
+
+@pytest.fixture(name="core_installed")
+def fixture_core_installed(coresys: CoreSys) -> None:
+    """Have a core release installed, whose image sandboxes run."""
+    coresys.homeassistant.version = AwesomeVersion("2027.1.0")
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "core_installed")
+async def test_install_places_core_integration(coresys: CoreSys):
+    """Test a core integration is recorded in a new sandbox, as core reads it."""
+    installation = await coresys.sandboxes.install("random", "box", "none", [])
+
+    assert installation == {
+        "installation_id": ANY,
+        "domain": "random",
+        "name": "random",
+        "version": "2027.1.0",
+        "grants": [],
+        "source": "core",
+    }
+    assert coresys.sandboxes.installations == [installation]
+    assert coresys.sandboxes.sandboxes == [
+        {
+            "id": "box",
+            "network": "none",
+            "lan_allow": [],
+            "installations": [installation["installation_id"]],
+        }
+    ]
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "core_installed")
+async def test_install_refuses_a_second_installation(coresys: CoreSys):
+    """Test one domain is sandboxed once."""
+    await coresys.sandboxes.install("random", "box", "none", [])
+
+    with pytest.raises(SandboxError, match="random is already sandboxed"):
+        await coresys.sandboxes.install("random", "other", "none", [])
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "path_extern", "core_installed")
+async def test_remove_last_installation_removes_sandbox(coresys: CoreSys):
+    """Test a sandbox left empty is stopped and its folders removed."""
+    installation = await coresys.sandboxes.install("random", "box", "none", [])
+    with patch.object(DockerSandbox, "run"):
+        await coresys.sandboxes.load()
+    config = coresys.sandboxes.path / "guests" / "box" / "config"
+    assert config.is_dir()
+
+    with patch.object(DockerSandbox, "stop") as stop:
+        await coresys.sandboxes.remove(installation["installation_id"])
+
+    stop.assert_called_once()
+    assert coresys.sandboxes.sandboxes == []
+    assert coresys.sandboxes.installations == []
+    assert not config.exists()
+    with pytest.raises(SandboxNotFound):
+        await coresys.sandboxes.remove(installation["installation_id"])
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "path_extern", "core_installed")
+async def test_guest_runs_from_fixed_template(
+    coresys: CoreSys, container: DockerContainer
+):
+    """Test a guest runs core's image confined, with only its two mounts."""
+    await coresys.sandboxes.install("random", "box", "none", [])
+
+    with (
+        patch.object(DockerAPI, "run", return_value=container.show.return_value) as run,
+        patch.object(DockerSandbox, "is_running", return_value=False),
+    ):
+        await coresys.sandboxes.start("box")
+
+    run.assert_called_once()
+    assert run.call_args.args == (coresys.homeassistant.image,)
+    kwargs = run.call_args.kwargs
+    assert kwargs["tag"] == "2027.1.0"
+    assert kwargs["name"] == "sandbox_box"
+    assert kwargs["network_mode"] == "none"
+    assert kwargs["dns"] is False
+    assert kwargs["user"] == "1000:100"
+    assert kwargs["read_only"] is True
+    assert kwargs["cap_drop"] == [Capabilities.ALL]
+    assert "cap_add" not in kwargs
+    assert "privileged" not in kwargs
+    assert kwargs["security_opt"] == ["no-new-privileges"]
+    assert kwargs["skip_cidfile"] is True
+    assert "environment" in kwargs
+    assert "SUPERVISOR_TOKEN" not in kwargs["environment"]
+    assert kwargs["mounts"] == [
+        DockerMount(
+            type=MountType.BIND,
+            source="/mnt/data/supervisor/sandbox/guests/box/config",
+            target="/config",
+            read_only=False,
+        ),
+        DockerMount(
+            type=MountType.BIND,
+            source="/mnt/data/supervisor/sandbox/sock/box",
+            target="/relay",
+            read_only=True,
+        ),
+    ]
+    assert kwargs["command"][-2:] == ["--satellite", "--skip-pip"]
+    config = coresys.sandboxes.path / "guests" / "box" / "config"
+    assert (config.stat().st_uid, config.stat().st_gid) == (1000, 100)
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data")
+@pytest.mark.parametrize("version", [None, LANDINGPAGE])
+async def test_start_refused_without_core(
+    coresys: CoreSys, version: AwesomeVersion | None
+):
+    """Test a sandbox is not started while there is no core image to run."""
+    coresys.homeassistant.version = AwesomeVersion("2027.1.0")
+    await coresys.sandboxes.install("random", "box", "none", [])
+    coresys.homeassistant.version = version
+
+    with pytest.raises(SandboxError, match="not installed"):
+        await coresys.sandboxes.start("box")
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "core_installed")
+async def test_record_is_core_format(coresys: CoreSys, tmp_path: Path):
+    """Test the data file is the record core reads: its sandboxes and installations."""
+    sandboxes = Sandboxes(coresys)
+    sandboxes._file = tmp_path / "installations.json"
+    await sandboxes.load_config()
+    await sandboxes.install("random", "box", "none", ["location"])
+
+    record = json.loads(sandboxes._file.read_text())
+    assert record == {
+        "sandboxes": [
+            {
+                "id": "box",
+                "network": "none",
+                "lan_allow": [],
+                "installations": [ANY],
+            }
+        ],
+        "installations": [
+            {
+                "installation_id": ANY,
+                "domain": "random",
+                "name": "random",
+                "version": "2027.1.0",
+                "grants": ["location"],
+                "source": "core",
+            }
+        ],
+    }

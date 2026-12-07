@@ -54,6 +54,7 @@ async def test_homeassistant_start(coresys: CoreSys, container: DockerContainer)
             "TZ": ANY,
             "SUPERVISOR_TOKEN": ANY,
             "HASSIO_TOKEN": ANY,
+            "HASS_SANDBOX_ROOT": "/sandbox",
             # no "HA_DUPLICATE_LOG_FILE"
         }
         assert run.call_args.kwargs["mounts"] == [
@@ -113,6 +114,24 @@ async def test_homeassistant_start(coresys: CoreSys, container: DockerContainer)
                 source=coresys.plugins.audio.path_extern_asound.as_posix(),
                 target="/etc/asound.conf",
                 read_only=True,
+            ),
+            DockerMount(
+                type=MountType.BIND,
+                source="/mnt/data/supervisor/sandbox",
+                target="/sandbox",
+                read_only=True,
+            ),
+            DockerMount(
+                type=MountType.BIND,
+                source="/mnt/data/supervisor/sandbox/sock",
+                target="/sandbox/sock",
+                read_only=False,
+            ),
+            DockerMount(
+                type=MountType.BIND,
+                source="/mnt/data/supervisor/sandbox/network",
+                target="/sandbox/network",
+                read_only=False,
             ),
             DockerMount(
                 type=MountType.BIND,
