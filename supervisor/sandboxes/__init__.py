@@ -43,6 +43,8 @@ from .validate import SCHEMA_SANDBOX_RECORD
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
+GUEST_CONFIGURATION = "homeassistant:\n  name: Satellite\n"
+
 
 class Sandboxes(CoreSysAttributes, FileConfiguration):
     """Manage sandboxes and the integrations placed in them."""
@@ -97,8 +99,11 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
             (self.path / SOCK_DIR / sandbox_id).mkdir(exist_ok=True)
             config = self.path / GUESTS_DIR / sandbox_id / "config"
             config.mkdir(parents=True, exist_ok=True)
+            # Without one, Home Assistant writes its default, which sets up default_config.
+            if not (yaml := config / "configuration.yaml").exists():
+                yaml.write_text(GUEST_CONFIGURATION)
             # The guest runs unprivileged and owns nothing else.
-            for path in (config.parent, config):
+            for path in (config.parent, config, yaml):
                 os.chown(path, GUEST_USER, GUEST_GROUP)
 
     def _discard(self, sandbox_id: str) -> None:

@@ -122,6 +122,9 @@ async def test_guest_runs_from_fixed_template(
     assert kwargs["command"][-2:] == ["--satellite", "--skip-pip"]
     config = coresys.sandboxes.path / "guests" / "box" / "config"
     assert (config.stat().st_uid, config.stat().st_gid) == (1000, 100)
+    yaml = config / "configuration.yaml"
+    assert yaml.read_text() == "homeassistant:\n  name: Satellite\n"
+    assert (yaml.stat().st_uid, yaml.stat().st_gid) == (1000, 100)
 
 
 @pytest.mark.usefixtures("tmp_supervisor_data")
