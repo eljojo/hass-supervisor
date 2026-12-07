@@ -1002,6 +1002,39 @@ async def test_core_loads_wrong_image_for_machine(
     )
 
 
+async def test_core_load_keeps_image_from_version_file(
+    coresys: CoreSys, container: DockerContainer
+):
+    """Test core keeps an image the version file names, published outside ghcr.io/home-assistant."""
+    coresys.homeassistant.set_image("ghcr.io/example/qemux86-64-homeassistant")
+    coresys.homeassistant.version = AwesomeVersion("2024.4.0")
+    container.show.return_value |= {
+        "Config": {"Labels": {"io.hass.version": "2024.4.0"}}
+    }
+
+    with (
+        patch.object(
+            Updater,
+            "image_homeassistant",
+            new=PropertyMock(return_value="ghcr.io/example/qemux86-64-homeassistant"),
+        ),
+        patch.object(
+            DockerAPI,
+            "pull_image",
+            return_value={
+                "Id": "abc123",
+                "Config": {"Labels": {"io.hass.version": "2024.4.0"}},
+            },
+        ) as pull_image,
+    ):
+        await coresys.homeassistant.core.load()
+
+    pull_image.assert_not_called()
+    container.delete.assert_not_called()
+    coresys.docker.images.delete.assert_not_called()
+    assert coresys.homeassistant.image == "ghcr.io/example/qemux86-64-homeassistant"
+
+
 @pytest.mark.usefixtures("path_extern")
 async def test_load_preinstalled_landingpage_keeps_version(
     coresys: CoreSys, container: DockerContainer

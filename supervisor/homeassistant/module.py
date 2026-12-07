@@ -209,7 +209,12 @@ class HomeAssistant(FileConfiguration, CoreSysAttributes):
     @property
     def default_image(self) -> str:
         """Return the default image for this system."""
-        return f"ghcr.io/home-assistant/{self.sys_machine}-homeassistant"
+        # Fork: the boot check replaces any core image not named this, so it follows the
+        # version file, which can name a core published elsewhere.
+        return (
+            self.sys_updater.image_homeassistant
+            or f"ghcr.io/home-assistant/{self.sys_machine}-homeassistant"
+        )
 
     @property
     def image(self) -> str:
