@@ -39,6 +39,8 @@ ATTR_STATE = "state"
 
 # A core integration, whose code comes with core's image.
 SOURCE_CORE = "core"
-# No network at all. The internet and owner-allowed addresses need the egress policy.
+# No network at all.
 NETWORK_NONE = "none"
+# The internet, never a private address (egress.py).
+NETWORK_INTERNET = "internet"
 GRANT_LOCATION = "location"

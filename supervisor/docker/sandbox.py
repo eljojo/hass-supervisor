@@ -1,9 +1,14 @@
-"""Docker object for a sandbox: a guest running sandboxed integrations."""
+"""Docker objects for a sandbox: its guest, and the namespace that fixes its network."""
 
+import asyncio
+from contextlib import suppress
+from http import HTTPStatus
 import logging
 
+import aiodocker
+
 from ..coresys import CoreSys
-from ..exceptions import DockerJobError
+from ..exceptions import DockerError, DockerJobError
 from ..jobs.const import JobConcurrency
 from ..jobs.decorator import Job
 from ..sandboxes.const import (
@@ -13,14 +18,136 @@ from ..sandboxes.const import (
     SANDBOX_DATA,
     SOCK_DIR,
 )
-from .const import Capabilities, DockerMount, MountType
+from ..sandboxes.egress import EGRESS_RULES, TABLE
+from .const import LABEL_MANAGED, Capabilities, DockerMount, MountType
 from .interface import DockerInterface
+from .utils import split_image_tag
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 SANDBOX_DOCKER_NAME = "sandbox_{sandbox_id}"
+SANDBOX_NETWORK_NAME = "sandbox_{sandbox_id}_net"
 PIDS_LIMIT = 256
 MEMORY = 512 * 1024 * 1024
+# The policy is loaded within milliseconds; the guest never starts before it is.
+POLICY_CHECKS = 50
+POLICY_CHECK_INTERVAL = 0.1
+
+
+class DockerSandboxNetwork(DockerInterface):
+    """A sandbox's network namespace, on a bridge network of its own, with its egress policy.
+
+    It runs the Supervisor's own image, which carries nftables, so no other image is needed.
+    It loads the policy, then sleeps holding the namespace the guest joins. Only it has
+    NET_ADMIN; the guest has no capability and cannot reach it.
+    """
+
+    def __init__(self, coresys: CoreSys, sandbox_id: str) -> None:
+        """Initialize the network namespace of one sandbox."""
+        self.sandbox_id = sandbox_id
+        super().__init__(coresys)
+
+    @property
+    def name(self) -> str:
+        """Return name of the namespace's container, and of its Docker network."""
+        return SANDBOX_NETWORK_NAME.format(sandbox_id=self.sandbox_id)
+
+    @property
+    def _supervisor_image(self) -> tuple[str | None, str]:
+        """Return the reference the running Supervisor was started from, split.
+
+        HA OS keeps the tag it starts the Supervisor from, while the version's own tag
+        can be gone, so the namespace uses the same reference.
+        """
+        if not (ref := self.sys_supervisor.instance.meta_config.get("Image")):
+            return self.sys_supervisor.image, str(self.sys_supervisor.version)
+        image, tag = split_image_tag(ref)
+        return image, tag or "latest"
+
+    @property
+    def image(self) -> str | None:
+        """Return the Supervisor's own image."""
+        return self._supervisor_image[0]
+
+    @property
+    def security_opt(self) -> list[str]:
+        """Keep Docker's default seccomp profile."""
+        return ["no-new-privileges"]
+
+    async def _ensure_network(self) -> None:
+        """Create the sandbox's bridge network, unless it exists."""
+        try:
+            await self.sys_docker.docker.networks.get(self.name)
+        except aiodocker.DockerError as err:
+            if err.status != HTTPStatus.NOT_FOUND:
+                raise DockerError(
+                    f"Can't get network {self.name}: {err}", _LOGGER.error
+                ) from err
+        else:
+            return
+        try:
+            await self.sys_docker.docker.networks.create(
+                {"Name": self.name, "Driver": "bridge", "Labels": {LABEL_MANAGED: ""}}
+            )
+        except aiodocker.DockerError as err:
+            raise DockerError(
+                f"Can't create network {self.name}: {err}", _LOGGER.error
+            ) from err
+
+    async def remove_network(self) -> None:
+        """Remove the sandbox's bridge network."""
+        try:
+            network = await self.sys_docker.docker.networks.get(self.name)
+            await network.delete()
+        except aiodocker.DockerError as err:
+            if err.status != HTTPStatus.NOT_FOUND:
+                raise DockerError(
+                    f"Can't remove network {self.name}: {err}", _LOGGER.error
+                ) from err
+
+    @Job(
+        name="docker_sandbox_network_run",
+        on_condition=DockerJobError,
+        concurrency=JobConcurrency.GROUP_REJECT,
+    )
+    async def run(self) -> None:
+        """Hold the namespace and load the policy; return once it is in place."""
+        await self._ensure_network()
+        await self._run(
+            tag=self._supervisor_image[1],
+            name=self.name,
+            hostname=self.name.replace("_", "-"),
+            detach=True,
+            init=False,
+            skip_cidfile=True,
+            dns=False,
+            network_mode=self.name,
+            read_only=True,
+            cap_drop=[Capabilities.ALL],
+            cap_add=[Capabilities.NET_ADMIN],
+            security_opt=self.security_opt,
+            pids_limit=16,
+            memory=64 * 1024 * 1024,
+            environment={"EGRESS_RULES": EGRESS_RULES},
+            entrypoint=[
+                "sh",
+                "-c",
+                'printf "%s" "$EGRESS_RULES" | nft -f - && exec sleep infinity',
+            ],
+        )
+        for _ in range(POLICY_CHECKS):
+            # The container may still be starting
+            with suppress(DockerError):
+                result = await self.sys_docker.container_run_inside(
+                    self.name, f"nft list table {TABLE}"
+                )
+                if result.exit_code == 0:
+                    return
+            await asyncio.sleep(POLICY_CHECK_INTERVAL)
+        await self.stop()
+        raise DockerError(
+            f"Egress policy of sandbox {self.sandbox_id} was not loaded", _LOGGER.error
+        )
 
 
 class DockerSandbox(DockerInterface):
@@ -75,18 +202,24 @@ class DockerSandbox(DockerInterface):
         on_condition=DockerJobError,
         concurrency=JobConcurrency.GROUP_REJECT,
     )
-    async def run(self) -> None:
-        """Run the guest."""
+    async def run(self, network_mode: str = "none") -> None:
+        """Run the guest: with no network, or in its namespace once the policy is loaded."""
+        # A guest in another container's namespace takes that container's hostname.
+        hostname = (
+            None
+            if network_mode.startswith("container:")
+            else self.name.replace("_", "-")
+        )
         await self._run(
             tag=str(self.sys_homeassistant.version),
             name=self.name,
-            hostname=self.name.replace("_", "-"),
+            hostname=hostname,
             detach=True,
             init=False,
             # No CID file: the guest gets no mount beyond the two above.
             skip_cidfile=True,
             dns=False,
-            network_mode="none",
+            network_mode=network_mode,
             user=f"{GUEST_USER}:{GUEST_GROUP}",
             read_only=True,
             cap_drop=[Capabilities.ALL],

@@ -18,6 +18,7 @@ RUN \
         git \
         libffi \
         libpulse \
+        nftables \
         musl \
         openssl \
         yaml \

@@ -54,7 +54,7 @@ async def test_api_install_info_remove(api_client: TestClient, coresys: CoreSys)
         pytest.param({"domain": "../x", "sandbox": "box"}, id="domain"),
         pytest.param({"domain": "random", "sandbox": "a/b"}, id="sandbox"),
         pytest.param(
-            {"domain": "random", "sandbox": "box", "network": "internet"},
+            {"domain": "random", "sandbox": "box", "network": "lan"},
             id="network",
         ),
         pytest.param(

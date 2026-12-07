@@ -10,9 +10,9 @@ import pytest
 
 from supervisor.coresys import CoreSys
 from supervisor.docker.const import Capabilities, DockerMount, MountType
-from supervisor.docker.manager import DockerAPI
-from supervisor.docker.sandbox import DockerSandbox
-from supervisor.exceptions import SandboxError, SandboxNotFound
+from supervisor.docker.manager import DockerAPI, ExecReturn
+from supervisor.docker.sandbox import DockerSandbox, DockerSandboxNetwork
+from supervisor.exceptions import DockerError, SandboxError, SandboxNotFound
 from supervisor.homeassistant.const import LANDINGPAGE
 from supervisor.sandboxes import Sandboxes
 
@@ -170,3 +170,93 @@ async def test_record_is_core_format(coresys: CoreSys, tmp_path: Path):
             }
         ],
     }
+
+
+@pytest.fixture(name="supervisor_image")
+def fixture_supervisor_image(coresys: CoreSys) -> None:
+    """Have the Supervisor's own image known, which a sandbox's namespace runs."""
+    coresys.supervisor.instance._meta["Config"]["Image"] = (
+        "ghcr.io/home-assistant/amd64-hassio-supervisor:latest"
+    )
+
+
+@pytest.mark.usefixtures(
+    "tmp_supervisor_data", "path_extern", "core_installed", "supervisor_image"
+)
+async def test_internet_sandbox_loads_policy_before_guest(
+    coresys: CoreSys, container: DockerContainer
+):
+    """Test a sandbox with network joins a namespace whose policy is loaded first."""
+    await coresys.sandboxes.install("random", "box", "internet", [])
+    calls: list[str] = []
+
+    async def run_inside(name: str, command: str) -> ExecReturn:
+        calls.append(f"check {name} {command}")
+        return ExecReturn(0, b"")
+
+    async def run(image: str, **kwargs) -> dict:
+        calls.append(f"run {kwargs['name']}")
+        return container.show.return_value
+
+    with (
+        patch.object(DockerAPI, "run", side_effect=run) as docker_run,
+        patch.object(DockerAPI, "container_run_inside", side_effect=run_inside),
+        patch.object(DockerSandbox, "is_running", return_value=False),
+        patch.object(DockerSandboxNetwork, "is_running", return_value=False),
+    ):
+        await coresys.sandboxes.start("box")
+
+    assert calls == [
+        "run sandbox_box_net",
+        "check sandbox_box_net nft list table inet hsbx",
+        "run sandbox_box",
+    ]
+    namespace, guest = (call.kwargs for call in docker_run.call_args_list)
+    assert docker_run.call_args_list[0].args == (
+        "ghcr.io/home-assistant/amd64-hassio-supervisor",
+    )
+    # The reference the running Supervisor was started from, not its version's tag
+    assert namespace["tag"] == "latest"
+    assert namespace["network_mode"] == "sandbox_box_net"
+    assert namespace["cap_drop"] == [Capabilities.ALL]
+    assert namespace["cap_add"] == [Capabilities.NET_ADMIN]
+    assert namespace["read_only"] is True
+    assert "mounts" not in namespace
+    assert (
+        "reject with icmpx admin-prohibited" in namespace["environment"]["EGRESS_RULES"]
+    )
+    assert guest["network_mode"] == "container:sandbox_box_net"
+    # Docker refuses a hostname with another container's namespace
+    assert guest["hostname"] is None
+    assert guest["cap_drop"] == [Capabilities.ALL]
+    assert "cap_add" not in guest
+
+
+@pytest.mark.usefixtures(
+    "tmp_supervisor_data", "path_extern", "core_installed", "supervisor_image"
+)
+async def test_guest_not_started_without_policy(
+    coresys: CoreSys, container: DockerContainer
+):
+    """Test the guest never starts when its namespace's policy did not load."""
+    await coresys.sandboxes.install("random", "box", "internet", [])
+
+    with (
+        patch.object(
+            DockerAPI, "run", return_value=container.show.return_value
+        ) as docker_run,
+        patch.object(
+            DockerAPI, "container_run_inside", return_value=ExecReturn(1, b"")
+        ),
+        patch.object(DockerSandboxNetwork, "is_running", return_value=False),
+        patch.object(DockerSandboxNetwork, "stop") as stop_namespace,
+        patch("supervisor.docker.sandbox.asyncio.sleep"),
+        pytest.raises(DockerError, match="Egress policy of sandbox box"),
+    ):
+        await coresys.sandboxes.start("box")
+
+    assert [call.kwargs["name"] for call in docker_run.call_args_list] == [
+        "sandbox_box_net"
+    ]
+    # Once before creating it, as for any container, and once when the policy is missing
+    assert stop_namespace.call_count == 2

@@ -14,7 +14,7 @@ import shutil
 from typing import Any
 
 from ..coresys import CoreSys, CoreSysAttributes
-from ..docker.sandbox import DockerSandbox
+from ..docker.sandbox import DockerSandbox, DockerSandboxNetwork
 from ..exceptions import DockerError, SandboxError, SandboxNotFound
 from ..homeassistant.const import LANDINGPAGE
 from ..utils.common import FileConfiguration
@@ -35,6 +35,7 @@ from .const import (
     GUEST_USER,
     GUESTS_DIR,
     NETWORK_DIR,
+    NETWORK_NONE,
     SANDBOX_DATA,
     SOCK_DIR,
     SOURCE_CORE,
@@ -54,6 +55,7 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         super().__init__(FILE_SANDBOX_RECORD, SCHEMA_SANDBOX_RECORD)
         self.coresys: CoreSys = coresys
         self._guests: dict[str, DockerSandbox] = {}
+        self._networks: dict[str, DockerSandboxNetwork] = {}
 
     @property
     def path(self) -> Path:
@@ -82,6 +84,12 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         if sandbox_id not in self._guests:
             self._guests[sandbox_id] = DockerSandbox(self.coresys, sandbox_id)
         return self._guests[sandbox_id]
+
+    def network(self, sandbox_id: str) -> DockerSandboxNetwork:
+        """Return the network namespace of a sandbox with network."""
+        if sandbox_id not in self._networks:
+            self._networks[sandbox_id] = DockerSandboxNetwork(self.coresys, sandbox_id)
+        return self._networks[sandbox_id]
 
     @property
     def _core_installed(self) -> bool:
@@ -128,20 +136,29 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
                 await self.start(sandbox[ATTR_ID])
 
     async def start(self, sandbox_id: str) -> None:
-        """Start a sandbox's guest, unless it is running."""
-        self.get(sandbox_id)
+        """Start a sandbox's guest, unless it is running; its network policy first."""
+        sandbox = self.get(sandbox_id)
         if not self._core_installed:
             raise SandboxError(
                 "Home Assistant Core is not installed; a sandbox runs its image",
                 _LOGGER.error,
             )
         await self.sys_run_in_executor(self._prepare, [sandbox_id])
-        await self.guest(sandbox_id).run()
+        network_mode = NETWORK_NONE
+        if sandbox[ATTR_NETWORK] != NETWORK_NONE:
+            network = self.network(sandbox_id)
+            await network.run()
+            network_mode = f"container:{network.name}"
+        await self.guest(sandbox_id).run(network_mode)
 
     async def stop(self, sandbox_id: str) -> None:
-        """Stop a sandbox's guest."""
+        """Stop a sandbox's guest, then its network namespace."""
         self.get(sandbox_id)
+        await self._stop(sandbox_id)
+
+    async def _stop(self, sandbox_id: str) -> None:
         await self.guest(sandbox_id).stop()
+        await self.network(sandbox_id).stop()
 
     async def install(
         self,
@@ -206,8 +223,10 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
             sandbox[ATTR_INSTALLATIONS].remove(installation_id)
             if not sandbox[ATTR_INSTALLATIONS]:
                 self.sandboxes.remove(sandbox)
-                await self.guest(sandbox[ATTR_ID]).stop()
+                await self._stop(sandbox[ATTR_ID])
+                await self.network(sandbox[ATTR_ID]).remove_network()
                 self._guests.pop(sandbox[ATTR_ID], None)
+                self._networks.pop(sandbox[ATTR_ID], None)
                 await self.sys_run_in_executor(self._discard, sandbox[ATTR_ID])
         await self.save_data()
         _LOGGER.info("Removed %s from its sandbox", installation[ATTR_DOMAIN])
