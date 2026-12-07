@@ -1,8 +1,11 @@
 """Validate the sandbox record and core's requests."""
 
+from ipaddress import IPv4Address
+
 import voluptuous as vol
 
 from .const import (
+    ATTR_ALLOW,
     ATTR_DOMAIN,
     ATTR_GRANTS,
     ATTR_ID,
@@ -19,6 +22,7 @@ from .const import (
     ATTR_VERSION,
     GRANT_LOCATION,
     NETWORK_INTERNET,
+    NETWORK_LAN,
     NETWORK_NONE,
     SOURCE_CORE,
     SOURCE_GIT,
@@ -35,7 +39,17 @@ RE_REPOSITORY = r"^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+)+$"
 RE_REF = r"^[0-9a-f]{40}$"
 
 GRANTS = [GRANT_LOCATION]
-NETWORKS = [NETWORK_NONE, NETWORK_INTERNET]
+
+
+def _ipv4(value: str) -> str:
+    """Return a single IPv4 address in its normal form."""
+    try:
+        return str(IPv4Address(value))
+    except ValueError as err:
+        raise vol.Invalid(f"{value} is not an IPv4 address") from err
+
+
+NETWORKS = [NETWORK_NONE, NETWORK_INTERNET, NETWORK_LAN]
 SOURCES = [SOURCE_CORE, SOURCE_GIT]
 
 SCHEMA_INSTALLATION = vol.Schema(
@@ -56,7 +70,7 @@ SCHEMA_SANDBOX = vol.Schema(
     {
         vol.Required(ATTR_ID): vol.Match(RE_SANDBOX_ID),
         vol.Required(ATTR_NETWORK): vol.In(NETWORKS),
-        vol.Optional(ATTR_LAN_ALLOW, default=list): vol.All([str], vol.Length(max=0)),
+        vol.Optional(ATTR_LAN_ALLOW, default=list): [vol.All(str, _ipv4)],
         vol.Optional(ATTR_INSTALLATIONS, default=list): [vol.Match(RE_INSTALLATION_ID)],
     },
     extra=vol.REMOVE_EXTRA,
@@ -79,6 +93,10 @@ SCHEMA_INSTALL = vol.Schema(
         vol.Optional(ATTR_GRANTS, default=list): [vol.In(GRANTS)],
         vol.Inclusive(ATTR_REPOSITORY, "git"): vol.Match(RE_REPOSITORY),
         vol.Inclusive(ATTR_REF, "git"): vol.Match(RE_REF),
+        # Private addresses the integration may reach from the start; network "lan" only.
+        vol.Optional(ATTR_ALLOW, default=list): vol.All(
+            [vol.All(str, _ipv4)], vol.Length(max=32)
+        ),
     }
 )
 

@@ -42,6 +42,7 @@ ATTR_SANDBOX = "sandbox"
 ATTR_STATE = "state"
 ATTR_REPOSITORY = "repository"
 ATTR_REF = "ref"
+ATTR_ALLOW = "allow"
 
 # A core integration, whose code comes with core's image.
 SOURCE_CORE = "core"
@@ -51,4 +52,6 @@ SOURCE_GIT = "git"
 NETWORK_NONE = "none"
 # The internet, never a private address (egress.py).
 NETWORK_INTERNET = "internet"
+# The internet, and the private addresses the owner allowed: at placement, or when core asks.
+NETWORK_LAN = "lan"
 GRANT_LOCATION = "location"

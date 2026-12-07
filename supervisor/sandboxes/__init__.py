@@ -7,6 +7,7 @@ data file, which core reads at boot from its read-only mount of the sandbox fold
 
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+from ipaddress import IPv4Address, IPv4Interface
 import json
 import logging
 import os
@@ -43,6 +44,7 @@ from .const import (
     GUEST_USER,
     GUESTS_DIR,
     NETWORK_DIR,
+    NETWORK_LAN,
     NETWORK_NONE,
     SANDBOX_DATA,
     SOCK_DIR,
@@ -50,6 +52,7 @@ from .const import (
     SOURCE_GIT,
     TMP_DIR,
 )
+from .egress import is_never
 from .validate import SCHEMA_BUILT, SCHEMA_SANDBOX_RECORD
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
@@ -119,6 +122,17 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         return self._builders[sandbox_id]
 
     @property
+    def _host_addresses(self) -> list[IPv4Address]:
+        """Return the host's own IPv4 addresses, where core listens too."""
+        return [
+            address.ip
+            for interface in self.sys_host.network.interfaces
+            if interface.ipv4
+            for address in interface.ipv4.address
+            if isinstance(address, IPv4Interface)
+        ]
+
+    @property
     def _core_installed(self) -> bool:
         version = self.sys_homeassistant.version
         return version is not None and version != LANDINGPAGE
@@ -132,6 +146,8 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
             (self.path / folder).mkdir(parents=True, exist_ok=True)
         for sandbox_id in sandbox_ids:
             (self.path / SOCK_DIR / sandbox_id).mkdir(exist_ok=True)
+            # Core writes the owner's grants here; only the namespace container mounts it.
+            (self.path / NETWORK_DIR / sandbox_id).mkdir(exist_ok=True)
             # A sandbox that was never built has nothing to import beyond core's image.
             (self.path / DEPS_DIR / sandbox_id / "site-packages").mkdir(
                 parents=True, exist_ok=True
@@ -181,7 +197,11 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         network_mode = NETWORK_NONE
         if sandbox[ATTR_NETWORK] != NETWORK_NONE:
             network = self.network(sandbox_id)
-            await network.run()
+            await network.run(
+                lan=sandbox[ATTR_NETWORK] == NETWORK_LAN,
+                allow=[IPv4Address(ip) for ip in sandbox[ATTR_LAN_ALLOW]],
+                host=self._host_addresses,
+            )
             network_mode = f"container:{network.name}"
         guest = self.guest(sandbox_id)
         guest.code = {
@@ -295,6 +315,7 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         name: str | None = None,
         repository: str | None = None,
         ref: str | None = None,
+        allow: list[str] | None = None,
     ) -> dict[str, Any]:
         """Place an integration in a sandbox, creating the sandbox if needed, and build it.
 
@@ -305,8 +326,24 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         self._require_core()
         if any(item[ATTR_DOMAIN] == domain for item in self.installations):
             raise SandboxError(f"{domain} is already sandboxed", _LOGGER.error)
+        allow = allow or []
+        if allow and network != NETWORK_LAN:
+            raise SandboxError(
+                "Only a sandbox with network lan reaches private addresses",
+                _LOGGER.error,
+            )
+        host = self._host_addresses
+        if never := [ip for ip in allow if is_never(IPv4Address(ip), host)]:
+            raise SandboxError(
+                f"A sandbox never reaches {', '.join(never)}: they belong to Home"
+                " Assistant or the Supervisor",
+                _LOGGER.error,
+            )
         sandbox = next((s for s in self.sandboxes if s[ATTR_ID] == sandbox_id), None)
-        if sandbox is not None and sandbox[ATTR_NETWORK] != network:
+        if sandbox is not None and (
+            sandbox[ATTR_NETWORK] != network
+            or (allow and sorted(allow) != sorted(sandbox[ATTR_LAN_ALLOW]))
+        ):
             raise SandboxError(
                 f"Sandbox {sandbox_id} has network {sandbox[ATTR_NETWORK]}; every"
                 " integration in it shares it",
@@ -332,7 +369,7 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
             sandbox = {
                 ATTR_ID: sandbox_id,
                 ATTR_NETWORK: network,
-                ATTR_LAN_ALLOW: [],
+                ATTR_LAN_ALLOW: sorted(set(allow)),
                 ATTR_INSTALLATIONS: [],
             }
             self.sandboxes.append(sandbox)

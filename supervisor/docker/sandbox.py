@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import suppress
 from http import HTTPStatus
+from ipaddress import IPv4Address
 import logging
 
 import aiodocker
@@ -17,11 +18,12 @@ from ..sandboxes.const import (
     GUEST_GROUP,
     GUEST_USER,
     GUESTS_DIR,
+    NETWORK_DIR,
     SANDBOX_DATA,
     SOCK_DIR,
     TMP_DIR,
 )
-from ..sandboxes.egress import EGRESS_RULES, TABLE
+from ..sandboxes.egress import GRANT_AGENT, NEVER_NETWORKS, TABLE, egress_rules
 from .const import LABEL_MANAGED, Capabilities, DockerMount, MountType
 from .interface import CommandReturn, DockerInterface
 from .utils import split_image_tag
@@ -116,9 +118,40 @@ class DockerSandboxNetwork(DockerInterface):
         on_condition=DockerJobError,
         concurrency=JobConcurrency.GROUP_REJECT,
     )
-    async def run(self) -> None:
-        """Hold the namespace and load the policy; return once it is in place."""
+    async def run(
+        self,
+        lan: bool = False,
+        allow: list[IPv4Address] | None = None,
+        host: list[IPv4Address] | None = None,
+    ) -> None:
+        """Hold the namespace and load the policy; return once it is in place.
+
+        With `lan`, the addresses in `allow` are let through, and an agent applies the
+        grants core writes; `host` are the host's own addresses, which nothing reaches.
+        """
         await self._ensure_network()
+        host = host or []
+        never = ",".join(
+            [*(str(net) for net in NEVER_NETWORKS), *(f"{ip}/32" for ip in host)]
+        )
+        then = 'python3 -c "$GRANT_AGENT"' if lan else "sleep infinity"
+        mounts = (
+            [
+                DockerMount(
+                    type=MountType.BIND,
+                    source=(
+                        self.sys_config.path_extern_supervisor
+                        / SANDBOX_DATA
+                        / NETWORK_DIR
+                        / self.sandbox_id
+                    ).as_posix(),
+                    target="/net",
+                    read_only=False,
+                )
+            ]
+            if lan
+            else None
+        )
         await self._run(
             tag=self._supervisor_image[1],
             name=self.name,
@@ -134,11 +167,16 @@ class DockerSandboxNetwork(DockerInterface):
             security_opt=self.security_opt,
             pids_limit=16,
             memory=64 * 1024 * 1024,
-            environment={"EGRESS_RULES": EGRESS_RULES},
+            mounts=mounts,
+            environment={
+                "EGRESS_RULES": egress_rules(host, (allow or []) if lan else []),
+                "GRANT_AGENT": GRANT_AGENT,
+                "NEVER": never,
+            },
             entrypoint=[
                 "sh",
                 "-c",
-                'printf "%s" "$EGRESS_RULES" | nft -f - && exec sleep infinity',
+                f'printf "%s" "$EGRESS_RULES" | nft -f - && exec {then}',
             ],
         )
         for _ in range(POLICY_CHECKS):

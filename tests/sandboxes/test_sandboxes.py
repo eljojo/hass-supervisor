@@ -1,8 +1,10 @@
 """Test the sandbox manager and its guests."""
 
+from ipaddress import IPv4Address
 import json
 from pathlib import Path
-from unittest.mock import ANY, patch
+import re
+from unittest.mock import ANY, PropertyMock, patch
 
 from aiodocker.containers import DockerContainer
 from awesomeversion import AwesomeVersion
@@ -251,7 +253,7 @@ async def test_internet_sandbox_loads_policy_before_guest(
     assert namespace["cap_drop"] == [Capabilities.ALL]
     assert namespace["cap_add"] == [Capabilities.NET_ADMIN]
     assert namespace["read_only"] is True
-    assert "mounts" not in namespace
+    assert namespace["mounts"] is None
     assert (
         "reject with icmpx admin-prohibited" in namespace["environment"]["EGRESS_RULES"]
     )
@@ -406,3 +408,100 @@ async def test_guest_mounts_build_read_only(
             read_only=True,
         ),
     ]
+
+
+HOST = IPv4Address("192.168.1.10")
+
+
+@pytest.mark.usefixtures(
+    "tmp_supervisor_data", "path_extern", "core_installed", "supervisor_image"
+)
+async def test_lan_sandbox_runs_grant_agent(
+    coresys: CoreSys, container: DockerContainer
+):
+    """Test a lan sandbox lets its fixed addresses through and applies core's grants."""
+    await coresys.sandboxes.install("onkyo", "box", "lan", [], allow=["192.168.1.50"])
+
+    with (
+        patch.object(DockerAPI, "run", return_value=container.show.return_value) as run,
+        patch.object(
+            DockerAPI, "container_run_inside", return_value=ExecReturn(0, b"")
+        ),
+        patch.object(DockerSandboxNetwork, "is_running", return_value=False),
+        patch.object(
+            Sandboxes, "_host_addresses", new=PropertyMock(return_value=[HOST])
+        ),
+    ):
+        await coresys.sandboxes.start("box")
+
+    namespace = run.call_args_list[0].kwargs
+    assert 'python3 -c "$GRANT_AGENT"' in namespace["entrypoint"][-1]
+    # Docker refuses a bind mount whose source is missing
+    assert (coresys.sandboxes.path / "network" / "box").is_dir()
+    assert namespace["mounts"] == [
+        DockerMount(
+            type=MountType.BIND,
+            source="/mnt/data/supervisor/sandbox/network/box",
+            target="/net",
+            read_only=False,
+        )
+    ]
+    assert namespace["environment"]["NEVER"] == "172.16.0.0/12,192.168.1.10/32"
+    rules = namespace["environment"]["EGRESS_RULES"]
+    assert "elements = { 172.16.0.0/12, 192.168.1.10 }" in rules
+    assert "    ip daddr 192.168.1.50 accept\n" in rules
+    # Core and the host are refused before any address the owner allowed
+    assert rules.index("ip daddr @never reject") < rules.index("192.168.1.50 accept")
+
+
+@pytest.mark.usefixtures(
+    "tmp_supervisor_data", "path_extern", "core_installed", "supervisor_image"
+)
+async def test_internet_sandbox_has_no_agent(
+    coresys: CoreSys, container: DockerContainer
+):
+    """Test only a lan sandbox gets the grant agent and the grants folder."""
+    await coresys.sandboxes.install("feedreader", "box", "internet", [])
+
+    with (
+        patch.object(DockerAPI, "run", return_value=container.show.return_value) as run,
+        patch.object(
+            DockerAPI, "container_run_inside", return_value=ExecReturn(0, b"")
+        ),
+        patch.object(DockerSandboxNetwork, "is_running", return_value=False),
+        patch.object(
+            Sandboxes, "_host_addresses", new=PropertyMock(return_value=[HOST])
+        ),
+    ):
+        await coresys.sandboxes.start("box")
+
+    namespace = run.call_args_list[0].kwargs
+    assert namespace["entrypoint"][-1].endswith("exec sleep infinity")
+    assert namespace["mounts"] is None
+    assert not re.search(
+        r"ip daddr [0-9.]+ accept", namespace["environment"]["EGRESS_RULES"]
+    )
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "core_installed")
+@pytest.mark.parametrize(
+    ("network", "allow", "message"),
+    [
+        pytest.param("lan", ["192.168.1.10"], "never reaches", id="the host"),
+        pytest.param("lan", ["172.30.32.1"], "never reaches", id="hassio network"),
+        pytest.param("internet", ["192.168.1.50"], "Only a sandbox", id="not lan"),
+    ],
+)
+async def test_install_refuses_allow(
+    coresys: CoreSys, network: str, allow: list[str], message: str
+):
+    """Test an allowed address is never core's, the host's or the Supervisor's."""
+    with (
+        patch.object(
+            Sandboxes, "_host_addresses", new=PropertyMock(return_value=[HOST])
+        ),
+        pytest.raises(SandboxError, match=message),
+    ):
+        await coresys.sandboxes.install("onkyo", "box", network, [], allow=allow)
+
+    assert coresys.sandboxes.sandboxes == []

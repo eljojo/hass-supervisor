@@ -6,6 +6,7 @@ from aiohttp import web
 
 from ..coresys import CoreSysAttributes
 from ..sandboxes.const import (
+    ATTR_ALLOW,
     ATTR_DOMAIN,
     ATTR_GRANTS,
     ATTR_ID,
@@ -55,6 +56,7 @@ class APISandboxes(CoreSysAttributes):
             body.get(ATTR_NAME),
             body.get(ATTR_REPOSITORY),
             body.get(ATTR_REF),
+            body[ATTR_ALLOW],
         )
 
     @api_process
