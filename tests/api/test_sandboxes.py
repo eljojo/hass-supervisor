@@ -9,8 +9,29 @@ import pytest
 from supervisor.coresys import CoreSys
 from supervisor.docker.const import ContainerState
 from supervisor.docker.sandbox import DockerSandbox
+from supervisor.sandboxes import Sandboxes
 
 from tests.const import TEST_ADDON_SLUG
+
+
+@pytest.fixture(autouse=True)
+def fixture_no_build(request: pytest.FixtureRequest):
+    """Stand in for the builder, unless a test builds for real."""
+    if request.node.get_closest_marker("real_build"):
+        yield
+        return
+
+    async def stand_in(manager: Sandboxes, sandbox: dict) -> dict:
+        return {
+            installation_id: {"name": "", "version": ""}
+            for installation_id in sandbox["installations"]
+        }
+
+    with (
+        patch.object(Sandboxes, "_build", autospec=True, side_effect=stand_in),
+        patch.object(DockerSandbox, "is_running", return_value=False),
+    ):
+        yield
 
 
 @pytest.fixture(name="core_installed")
@@ -62,6 +83,37 @@ async def test_api_install_info_remove(api_client: TestClient, coresys: CoreSys)
         ),
         pytest.param(
             {"domain": "random", "sandbox": "box", "image": "evil"}, id="image"
+        ),
+        pytest.param(
+            {
+                "domain": "x",
+                "sandbox": "box",
+                "repository": "http://github.com/a/b",
+                "ref": "0" * 40,
+            },
+            id="repository not https",
+        ),
+        pytest.param(
+            {
+                "domain": "x",
+                "sandbox": "box",
+                "repository": "file:///etc",
+                "ref": "0" * 40,
+            },
+            id="repository a path",
+        ),
+        pytest.param(
+            {
+                "domain": "x",
+                "sandbox": "box",
+                "repository": "https://github.com/a/b",
+                "ref": "main",
+            },
+            id="ref not a commit",
+        ),
+        pytest.param(
+            {"domain": "x", "sandbox": "box", "repository": "https://github.com/a/b"},
+            id="repository without ref",
         ),
     ],
 )

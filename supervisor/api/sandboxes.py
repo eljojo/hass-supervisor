@@ -12,6 +12,8 @@ from ..sandboxes.const import (
     ATTR_INSTALLATIONS,
     ATTR_NAME,
     ATTR_NETWORK,
+    ATTR_REF,
+    ATTR_REPOSITORY,
     ATTR_SANDBOX,
     ATTR_SANDBOXES,
     ATTR_STATE,
@@ -43,7 +45,7 @@ class APISandboxes(CoreSysAttributes):
     @api_process
     @require_home_assistant
     async def install(self, request: web.Request) -> dict[str, Any]:
-        """Place a core integration in a sandbox."""
+        """Place an integration in a sandbox and build it."""
         body = await api_validate(SCHEMA_INSTALL, request)
         return await self.sys_sandboxes.install(
             body[ATTR_DOMAIN],
@@ -51,6 +53,8 @@ class APISandboxes(CoreSysAttributes):
             body[ATTR_NETWORK],
             body[ATTR_GRANTS],
             body.get(ATTR_NAME),
+            body.get(ATTR_REPOSITORY),
+            body.get(ATTR_REF),
         )
 
     @api_process

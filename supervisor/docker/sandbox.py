@@ -11,22 +11,28 @@ from ..coresys import CoreSys
 from ..exceptions import DockerError, DockerJobError
 from ..jobs.const import JobConcurrency
 from ..jobs.decorator import Job
+from ..sandboxes.build import BUILD_SCRIPT
 from ..sandboxes.const import (
+    DEPS_DIR,
     GUEST_GROUP,
     GUEST_USER,
     GUESTS_DIR,
     SANDBOX_DATA,
     SOCK_DIR,
+    TMP_DIR,
 )
 from ..sandboxes.egress import EGRESS_RULES, TABLE
 from .const import LABEL_MANAGED, Capabilities, DockerMount, MountType
-from .interface import DockerInterface
+from .interface import CommandReturn, DockerInterface
 from .utils import split_image_tag
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 SANDBOX_DOCKER_NAME = "sandbox_{sandbox_id}"
 SANDBOX_NETWORK_NAME = "sandbox_{sandbox_id}_net"
+SANDBOX_BUILDER_NAME = "sandbox_{sandbox_id}_build"
+BUILDER_PIDS_LIMIT = 512
+BUILDER_MEMORY = 1024 * 1024 * 1024
 PIDS_LIMIT = 256
 MEMORY = 512 * 1024 * 1024
 # The policy is loaded within milliseconds; the guest never starts before it is.
@@ -160,6 +166,8 @@ class DockerSandbox(DockerInterface):
     def __init__(self, coresys: CoreSys, sandbox_id: str) -> None:
         """Initialize the guest of one sandbox."""
         self.sandbox_id = sandbox_id
+        # The Marketplace members' code the builder fetched: {domain: installation_id}
+        self.code: dict[str, str] = {}
         super().__init__(coresys)
 
     @property
@@ -179,8 +187,13 @@ class DockerSandbox(DockerInterface):
 
     @property
     def mounts(self) -> list[DockerMount]:
-        """Return the guest's mounts: its own config and its relay socket's folder."""
+        """Return the guest's mounts.
+
+        Its own config, its relay socket's folder, and what the builder made: the packages,
+        and each Marketplace member's code. Only the config is writable.
+        """
         root = self.sys_config.path_extern_supervisor / SANDBOX_DATA
+        deps = root / DEPS_DIR / self.sandbox_id
         return [
             DockerMount(
                 type=MountType.BIND,
@@ -194,6 +207,21 @@ class DockerSandbox(DockerInterface):
                 source=(root / SOCK_DIR / self.sandbox_id).as_posix(),
                 target="/relay",
                 read_only=True,
+            ),
+            DockerMount(
+                type=MountType.BIND,
+                source=(deps / "site-packages").as_posix(),
+                target="/deps",
+                read_only=True,
+            ),
+            *(
+                DockerMount(
+                    type=MountType.BIND,
+                    source=(deps / "code" / installation_id / domain).as_posix(),
+                    target=f"/config/custom_components/{domain}",
+                    read_only=True,
+                )
+                for domain, installation_id in sorted(self.code.items())
             ),
         ]
 
@@ -216,7 +244,7 @@ class DockerSandbox(DockerInterface):
             hostname=hostname,
             detach=True,
             init=False,
-            # No CID file: the guest gets no mount beyond the two above.
+            # No CID file: the guest gets no mount beyond its own.
             skip_cidfile=True,
             dns=False,
             network_mode=network_mode,
@@ -228,7 +256,11 @@ class DockerSandbox(DockerInterface):
             memory=MEMORY,
             mounts=self.mounts,
             tmpfs={"/tmp": "rw,size=64m"},  # noqa: S108
-            environment={"HOME": "/tmp", "PYTHONDONTWRITEBYTECODE": "1"},  # noqa: S108
+            environment={
+                "HOME": "/tmp",  # noqa: S108
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPATH": "/deps",
+            },
             entrypoint=["python3"],
             command=[
                 "-m",
@@ -245,3 +277,88 @@ class DockerSandbox(DockerInterface):
             self.image,
             self.sys_homeassistant.version,
         )
+
+
+class DockerSandboxBuilder(DockerInterface):
+    """A sandbox's disposable builder: core's image, confined like the guest.
+
+    It runs in the sandbox's network namespace, under the same egress policy, and writes only
+    its staging folder and its scratch space.
+    """
+
+    def __init__(self, coresys: CoreSys, sandbox_id: str) -> None:
+        """Initialize the builder of one sandbox."""
+        self.sandbox_id = sandbox_id
+        super().__init__(coresys)
+
+    @property
+    def name(self) -> str:
+        """Return name of the builder's container."""
+        return SANDBOX_BUILDER_NAME.format(sandbox_id=self.sandbox_id)
+
+    @property
+    def image(self) -> str:
+        """Return core's image, which has git, uv and the versions core pins."""
+        return self.sys_homeassistant.image
+
+    @property
+    def security_opt(self) -> list[str]:
+        """Keep Docker's default seccomp profile."""
+        return ["no-new-privileges"]
+
+    async def build(
+        self, namespace: str, staging: str, plan: str, cutoff: str
+    ) -> CommandReturn:
+        """Run the build to its end and return its exit code and log."""
+        root = self.sys_config.path_extern_supervisor / SANDBOX_DATA
+        await self._run(
+            tag=str(self.sys_homeassistant.version),
+            name=self.name,
+            detach=True,
+            init=False,
+            skip_cidfile=True,
+            dns=False,
+            network_mode=f"container:{namespace}",
+            user=f"{GUEST_USER}:{GUEST_GROUP}",
+            read_only=True,
+            cap_drop=[Capabilities.ALL],
+            security_opt=self.security_opt,
+            pids_limit=BUILDER_PIDS_LIMIT,
+            memory=BUILDER_MEMORY,
+            mounts=[
+                DockerMount(
+                    type=MountType.BIND,
+                    source=(root / DEPS_DIR / staging).as_posix(),
+                    target="/out",
+                    read_only=False,
+                ),
+                DockerMount(
+                    type=MountType.BIND,
+                    source=(root / TMP_DIR / self.sandbox_id).as_posix(),
+                    target="/tmp",  # noqa: S108
+                    read_only=False,
+                ),
+            ],
+            environment={
+                "HOME": "/tmp",  # noqa: S108
+                "UV_CACHE_DIR": "/tmp/uv",  # noqa: S108
+                # Home Assistant's wheel index publishes no upload dates, so the release
+                # hold would leave out everything it serves; the builder uses PyPI only.
+                "UV_EXTRA_INDEX_URL": "",
+                "CUTOFF": cutoff,
+                "BUILD_PLAN": plan,
+            },
+            entrypoint=["python3", "-c", BUILD_SCRIPT],
+        )
+        container = self.sys_docker.containers.container(self.name)
+        try:
+            result = await container.wait()
+            log = await container.log(stdout=True, stderr=True, follow=False)
+        except aiodocker.DockerError as err:
+            raise DockerError(
+                f"Can't follow the build of sandbox {self.sandbox_id}: {err}",
+                _LOGGER.error,
+            ) from err
+        finally:
+            await self.stop()
+        return CommandReturn(result["StatusCode"], log)

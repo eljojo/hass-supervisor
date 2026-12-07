@@ -11,6 +11,8 @@ from .const import (
     ATTR_LAN_ALLOW,
     ATTR_NAME,
     ATTR_NETWORK,
+    ATTR_REF,
+    ATTR_REPOSITORY,
     ATTR_SANDBOX,
     ATTR_SANDBOXES,
     ATTR_SOURCE,
@@ -19,6 +21,7 @@ from .const import (
     NETWORK_INTERNET,
     NETWORK_NONE,
     SOURCE_CORE,
+    SOURCE_GIT,
 )
 
 # The same patterns core applies when it reads the record. A sandbox ID names a container
@@ -26,10 +29,14 @@ from .const import (
 RE_DOMAIN = r"^[a-z0-9_]{1,64}$"
 RE_INSTALLATION_ID = r"^[a-f0-9]{12,32}$"
 RE_SANDBOX_ID = r"^[a-z0-9_-]{1,32}$"
+# A Marketplace integration comes from a public repository over HTTPS, at a full commit
+# hash, so the code the owner reviewed is the code that runs.
+RE_REPOSITORY = r"^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+)+$"
+RE_REF = r"^[0-9a-f]{40}$"
 
 GRANTS = [GRANT_LOCATION]
 NETWORKS = [NETWORK_NONE, NETWORK_INTERNET]
-SOURCES = [SOURCE_CORE]
+SOURCES = [SOURCE_CORE, SOURCE_GIT]
 
 SCHEMA_INSTALLATION = vol.Schema(
     {
@@ -39,6 +46,8 @@ SCHEMA_INSTALLATION = vol.Schema(
         vol.Required(ATTR_VERSION): vol.All(str, vol.Length(max=50)),
         vol.Optional(ATTR_GRANTS, default=list): [vol.In(GRANTS)],
         vol.Required(ATTR_SOURCE): vol.In(SOURCES),
+        vol.Inclusive(ATTR_REPOSITORY, "git"): vol.Match(RE_REPOSITORY),
+        vol.Inclusive(ATTR_REF, "git"): vol.Match(RE_REF),
     },
     extra=vol.REMOVE_EXTRA,
 )
@@ -68,5 +77,17 @@ SCHEMA_INSTALL = vol.Schema(
         vol.Required(ATTR_SANDBOX): vol.Match(RE_SANDBOX_ID),
         vol.Optional(ATTR_NETWORK, default=NETWORK_NONE): vol.In(NETWORKS),
         vol.Optional(ATTR_GRANTS, default=list): [vol.In(GRANTS)],
+        vol.Inclusive(ATTR_REPOSITORY, "git"): vol.Match(RE_REPOSITORY),
+        vol.Inclusive(ATTR_REF, "git"): vol.Match(RE_REF),
+    }
+)
+
+# What the builder reports of each member's manifest.
+SCHEMA_BUILT = vol.Schema(
+    {
+        vol.Match(RE_INSTALLATION_ID): {
+            vol.Required(ATTR_NAME): vol.All(str, vol.Length(max=100)),
+            vol.Required(ATTR_VERSION): vol.All(str, vol.Length(max=50)),
+        }
     }
 )

@@ -1,11 +1,13 @@
 """Sandboxes: guests the Supervisor launches for integrations core runs out of its process.
 
-Core asks for them, naming an integration, a sandbox and its network. Everything else is
-fixed here (`DockerSandbox`). The record of what runs where is this manager's data file,
-which core reads at boot from its read-only mount of the sandbox folder.
+Core asks for them, naming an integration, its source, a sandbox and its network. Everything
+else is fixed here (`docker/sandbox.py`). The record of what runs where is this manager's
+data file, which core reads at boot from its read-only mount of the sandbox folder.
 """
 
 from contextlib import suppress
+from datetime import UTC, datetime, timedelta
+import json
 import logging
 import os
 from pathlib import Path
@@ -13,11 +15,14 @@ import secrets
 import shutil
 from typing import Any
 
+import voluptuous as vol
+
 from ..coresys import CoreSys, CoreSysAttributes
-from ..docker.sandbox import DockerSandbox, DockerSandboxNetwork
+from ..docker.sandbox import DockerSandbox, DockerSandboxBuilder, DockerSandboxNetwork
 from ..exceptions import DockerError, SandboxError, SandboxNotFound
 from ..homeassistant.const import LANDINGPAGE
 from ..utils.common import FileConfiguration
+from .build import RELEASE_HOLD_DAYS
 from .const import (
     ATTR_DOMAIN,
     ATTR_GRANTS,
@@ -27,9 +32,12 @@ from .const import (
     ATTR_LAN_ALLOW,
     ATTR_NAME,
     ATTR_NETWORK,
+    ATTR_REF,
+    ATTR_REPOSITORY,
     ATTR_SANDBOXES,
     ATTR_SOURCE,
     ATTR_VERSION,
+    DEPS_DIR,
     FILE_SANDBOX_RECORD,
     GUEST_GROUP,
     GUEST_USER,
@@ -39,12 +47,16 @@ from .const import (
     SANDBOX_DATA,
     SOCK_DIR,
     SOURCE_CORE,
+    SOURCE_GIT,
+    TMP_DIR,
 )
-from .validate import SCHEMA_SANDBOX_RECORD
+from .validate import SCHEMA_BUILT, SCHEMA_SANDBOX_RECORD
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 GUEST_CONFIGURATION = "homeassistant:\n  name: Satellite\n"
+# The end of a failed build's log that reaches core.
+BUILD_LOG_TAIL = 20
 
 
 class Sandboxes(CoreSysAttributes, FileConfiguration):
@@ -56,6 +68,7 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         self.coresys: CoreSys = coresys
         self._guests: dict[str, DockerSandbox] = {}
         self._networks: dict[str, DockerSandboxNetwork] = {}
+        self._builders: dict[str, DockerSandboxBuilder] = {}
 
     @property
     def path(self) -> Path:
@@ -79,6 +92,14 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
                 return sandbox
         raise SandboxNotFound(f"No sandbox {sandbox_id}")
 
+    def members(self, sandbox: dict[str, Any]) -> list[dict[str, Any]]:
+        """Return the installations placed in a sandbox."""
+        return [
+            item
+            for item in self.installations
+            if item[ATTR_INSTALLATION_ID] in sandbox[ATTR_INSTALLATIONS]
+        ]
+
     def guest(self, sandbox_id: str) -> DockerSandbox:
         """Return the guest container of a sandbox."""
         if sandbox_id not in self._guests:
@@ -86,10 +107,16 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         return self._guests[sandbox_id]
 
     def network(self, sandbox_id: str) -> DockerSandboxNetwork:
-        """Return the network namespace of a sandbox with network."""
+        """Return the network namespace of a sandbox."""
         if sandbox_id not in self._networks:
             self._networks[sandbox_id] = DockerSandboxNetwork(self.coresys, sandbox_id)
         return self._networks[sandbox_id]
+
+    def builder(self, sandbox_id: str) -> DockerSandboxBuilder:
+        """Return the builder of a sandbox."""
+        if sandbox_id not in self._builders:
+            self._builders[sandbox_id] = DockerSandboxBuilder(self.coresys, sandbox_id)
+        return self._builders[sandbox_id]
 
     @property
     def _core_installed(self) -> bool:
@@ -101,10 +128,14 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
 
         Must be run in executor.
         """
-        for folder in (SOCK_DIR, NETWORK_DIR, GUESTS_DIR):
+        for folder in (SOCK_DIR, NETWORK_DIR, GUESTS_DIR, DEPS_DIR, TMP_DIR):
             (self.path / folder).mkdir(parents=True, exist_ok=True)
         for sandbox_id in sandbox_ids:
             (self.path / SOCK_DIR / sandbox_id).mkdir(exist_ok=True)
+            # A sandbox that was never built has nothing to import beyond core's image.
+            (self.path / DEPS_DIR / sandbox_id / "site-packages").mkdir(
+                parents=True, exist_ok=True
+            )
             config = self.path / GUESTS_DIR / sandbox_id / "config"
             config.mkdir(parents=True, exist_ok=True)
             # Without one, Home Assistant writes its default, which sets up default_config.
@@ -119,7 +150,7 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
 
         Must be run in executor.
         """
-        for folder in (GUESTS_DIR, SOCK_DIR, NETWORK_DIR):
+        for folder in (GUESTS_DIR, SOCK_DIR, NETWORK_DIR, DEPS_DIR, TMP_DIR):
             shutil.rmtree(self.path / folder / sandbox_id, ignore_errors=True)
 
     async def load(self) -> None:
@@ -135,21 +166,30 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
             with suppress(SandboxError, DockerError):
                 await self.start(sandbox[ATTR_ID])
 
-    async def start(self, sandbox_id: str) -> None:
-        """Start a sandbox's guest, unless it is running; its network policy first."""
-        sandbox = self.get(sandbox_id)
+    def _require_core(self) -> None:
         if not self._core_installed:
             raise SandboxError(
                 "Home Assistant Core is not installed; a sandbox runs its image",
                 _LOGGER.error,
             )
+
+    async def start(self, sandbox_id: str) -> None:
+        """Start a sandbox's guest, unless it is running; its network policy first."""
+        sandbox = self.get(sandbox_id)
+        self._require_core()
         await self.sys_run_in_executor(self._prepare, [sandbox_id])
         network_mode = NETWORK_NONE
         if sandbox[ATTR_NETWORK] != NETWORK_NONE:
             network = self.network(sandbox_id)
             await network.run()
             network_mode = f"container:{network.name}"
-        await self.guest(sandbox_id).run(network_mode)
+        guest = self.guest(sandbox_id)
+        guest.code = {
+            item[ATTR_DOMAIN]: item[ATTR_INSTALLATION_ID]
+            for item in self.members(sandbox)
+            if item[ATTR_SOURCE] == SOURCE_GIT
+        }
+        await guest.run(network_mode)
 
     async def stop(self, sandbox_id: str) -> None:
         """Stop a sandbox's guest, then its network namespace."""
@@ -160,6 +200,92 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         await self.guest(sandbox_id).stop()
         await self.network(sandbox_id).stop()
 
+    async def _restart_if_running(self, sandbox_id: str) -> None:
+        """Restart a running guest, so it picks up a new build."""
+        if await self.guest(sandbox_id).is_running():
+            await self.guest(sandbox_id).stop()
+            await self.start(sandbox_id)
+
+    def _staging(self, sandbox_id: str) -> None:
+        """Give the builder an empty staging folder and scratch space.
+
+        Must be run in executor.
+        """
+        for path in (
+            self.path / DEPS_DIR / f"{sandbox_id}.new",
+            self.path / TMP_DIR / sandbox_id,
+        ):
+            shutil.rmtree(path, ignore_errors=True)
+            path.mkdir(parents=True)
+            os.chown(path, GUEST_USER, GUEST_GROUP)
+
+    def _finish_build(self, sandbox_id: str, succeeded: bool) -> Any:
+        """Swap a successful build in for the previous one; return its manifests.
+
+        Must be run in executor.
+        """
+        staging = self.path / DEPS_DIR / f"{sandbox_id}.new"
+        shutil.rmtree(self.path / TMP_DIR / sandbox_id, ignore_errors=True)
+        if not succeeded:
+            shutil.rmtree(staging, ignore_errors=True)
+            return None
+        manifests = json.loads((staging / "manifests.json").read_text())
+        current = self.path / DEPS_DIR / sandbox_id
+        shutil.rmtree(current, ignore_errors=True)
+        staging.rename(current)
+        return manifests
+
+    async def _build(self, sandbox: dict[str, Any]) -> dict[str, dict[str, str]]:
+        """Build a sandbox's members together; return each one's name and version.
+
+        The previous build stays in place unless this one succeeds.
+        """
+        sandbox_id = sandbox[ATTR_ID]
+        plan = [
+            {
+                ATTR_INSTALLATION_ID: item[ATTR_INSTALLATION_ID],
+                ATTR_DOMAIN: item[ATTR_DOMAIN],
+                **(
+                    {ATTR_REPOSITORY: item[ATTR_REPOSITORY], ATTR_REF: item[ATTR_REF]}
+                    if item[ATTR_SOURCE] == SOURCE_GIT
+                    else {}
+                ),
+            }
+            for item in self.members(sandbox)
+        ]
+        cutoff = (datetime.now(UTC) - timedelta(days=RELEASE_HOLD_DAYS)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        await self.sys_run_in_executor(self._prepare, [sandbox_id])
+        await self.sys_run_in_executor(self._staging, sandbox_id)
+        # Fetching needs the internet, so a builder always runs under the egress policy,
+        # whatever network the guest has.
+        network = self.network(sandbox_id)
+        guest_running = await self.guest(sandbox_id).is_running()
+        await network.run()
+        try:
+            result = await self.builder(sandbox_id).build(
+                network.name, f"{sandbox_id}.new", json.dumps(plan), cutoff
+            )
+        finally:
+            if sandbox[ATTR_NETWORK] == NETWORK_NONE or not guest_running:
+                await network.stop()
+        manifests = await self.sys_run_in_executor(
+            self._finish_build, sandbox_id, result.exit_code == 0
+        )
+        if manifests is None:
+            tail = "".join(result.log[-BUILD_LOG_TAIL:])
+            raise SandboxError(
+                f"Building sandbox {sandbox_id} failed:\n{tail}", _LOGGER.error
+            )
+        try:
+            return SCHEMA_BUILT(manifests)
+        except vol.Invalid as err:
+            raise SandboxError(
+                f"Building sandbox {sandbox_id} gave an invalid result: {err}",
+                _LOGGER.error,
+            ) from err
+
     async def install(
         self,
         domain: str,
@@ -167,11 +293,16 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         network: str,
         grants: list[str],
         name: str | None = None,
+        repository: str | None = None,
+        ref: str | None = None,
     ) -> dict[str, Any]:
-        """Place a core integration in a sandbox, creating the sandbox if needed.
+        """Place an integration in a sandbox, creating the sandbox if needed, and build it.
 
-        Core reads the record at boot, so it runs the integration after its next restart.
+        A core integration comes with core's image; a Marketplace one is fetched from its
+        repository at the commit core names. Core reads the record at boot, so it runs the
+        integration after its next restart.
         """
+        self._require_core()
         if any(item[ATTR_DOMAIN] == domain for item in self.installations):
             raise SandboxError(f"{domain} is already sandboxed", _LOGGER.error)
         sandbox = next((s for s in self.sandboxes if s[ATTR_ID] == sandbox_id), None)
@@ -181,7 +312,7 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
                 " integration in it shares it",
                 _LOGGER.error,
             )
-        installation = {
+        installation: dict[str, Any] = {
             ATTR_INSTALLATION_ID: secrets.token_hex(6),
             ATTR_DOMAIN: domain,
             ATTR_NAME: name or domain,
@@ -190,6 +321,13 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
             ATTR_GRANTS: sorted(grants),
             ATTR_SOURCE: SOURCE_CORE,
         }
+        if repository is not None:
+            installation |= {
+                ATTR_SOURCE: SOURCE_GIT,
+                ATTR_REPOSITORY: repository,
+                ATTR_REF: ref,
+            }
+        created = sandbox is None
         if sandbox is None:
             sandbox = {
                 ATTR_ID: sandbox_id,
@@ -200,8 +338,22 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
             self.sandboxes.append(sandbox)
         sandbox[ATTR_INSTALLATIONS].append(installation[ATTR_INSTALLATION_ID])
         self.installations.append(installation)
+        try:
+            built = await self._build(sandbox)
+        except SandboxError, DockerError:
+            # Nothing is recorded for an integration that did not build.
+            self.installations.remove(installation)
+            sandbox[ATTR_INSTALLATIONS].remove(installation[ATTR_INSTALLATION_ID])
+            if created:
+                self.sandboxes.remove(sandbox)
+            raise
+        if installation[ATTR_SOURCE] == SOURCE_GIT:
+            manifest = built[installation[ATTR_INSTALLATION_ID]]
+            installation[ATTR_NAME] = name or manifest[ATTR_NAME] or domain
+            installation[ATTR_VERSION] = manifest[ATTR_VERSION]
         await self.save_data()
         _LOGGER.info("Placed %s in sandbox %s", domain, sandbox_id)
+        await self._restart_if_running(sandbox_id)
         return installation
 
     async def remove(self, installation_id: str) -> None:
@@ -227,6 +379,7 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
                 await self.network(sandbox[ATTR_ID]).remove_network()
                 self._guests.pop(sandbox[ATTR_ID], None)
                 self._networks.pop(sandbox[ATTR_ID], None)
+                self._builders.pop(sandbox[ATTR_ID], None)
                 await self.sys_run_in_executor(self._discard, sandbox[ATTR_ID])
         await self.save_data()
         _LOGGER.info("Removed %s from its sandbox", installation[ATTR_DOMAIN])

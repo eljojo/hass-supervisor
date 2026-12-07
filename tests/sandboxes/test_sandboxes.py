@@ -10,11 +10,35 @@ import pytest
 
 from supervisor.coresys import CoreSys
 from supervisor.docker.const import Capabilities, DockerMount, MountType
-from supervisor.docker.manager import DockerAPI, ExecReturn
-from supervisor.docker.sandbox import DockerSandbox, DockerSandboxNetwork
+from supervisor.docker.manager import CommandReturn, DockerAPI, ExecReturn
+from supervisor.docker.sandbox import (
+    DockerSandbox,
+    DockerSandboxBuilder,
+    DockerSandboxNetwork,
+)
 from supervisor.exceptions import DockerError, SandboxError, SandboxNotFound
 from supervisor.homeassistant.const import LANDINGPAGE
 from supervisor.sandboxes import Sandboxes
+
+
+@pytest.fixture(autouse=True)
+def fixture_no_build(request: pytest.FixtureRequest):
+    """Stand in for the builder, unless a test builds for real."""
+    if request.node.get_closest_marker("real_build"):
+        yield
+        return
+
+    async def stand_in(manager: Sandboxes, sandbox: dict) -> dict:
+        return {
+            installation_id: {"name": "", "version": ""}
+            for installation_id in sandbox["installations"]
+        }
+
+    with (
+        patch.object(Sandboxes, "_build", autospec=True, side_effect=stand_in),
+        patch.object(DockerSandbox, "is_running", return_value=False),
+    ):
+        yield
 
 
 @pytest.fixture(name="core_installed")
@@ -116,6 +140,12 @@ async def test_guest_runs_from_fixed_template(
             type=MountType.BIND,
             source="/mnt/data/supervisor/sandbox/sock/box",
             target="/relay",
+            read_only=True,
+        ),
+        DockerMount(
+            type=MountType.BIND,
+            source="/mnt/data/supervisor/sandbox/deps/box/site-packages",
+            target="/deps",
             read_only=True,
         ),
     ]
@@ -260,3 +290,119 @@ async def test_guest_not_started_without_policy(
     ]
     # Once before creating it, as for any container, and once when the policy is missing
     assert stop_namespace.call_count == 2
+
+
+REPOSITORY = "https://github.com/example/ha-thing"
+REF = "a" * 40
+
+
+@pytest.mark.real_build
+@pytest.mark.usefixtures("tmp_supervisor_data", "path_extern", "core_installed")
+async def test_install_builds_marketplace_integration(coresys: CoreSys):
+    """Test a Marketplace member is built at its commit, under the egress policy."""
+    builds: list[dict] = []
+
+    async def build(namespace: str, staging: str, plan: str, cutoff: str):
+        builds.append({"namespace": namespace, "staging": staging, "plan": plan})
+        out = coresys.sandboxes.path / "deps" / staging
+        (installation_id,) = (m["installation_id"] for m in json.loads(plan))
+
+        def write() -> None:
+            (out / "site-packages").mkdir()
+            (out / "manifests.json").write_text(
+                json.dumps({installation_id: {"name": "Thing", "version": "1.2.3"}})
+            )
+
+        await coresys.run_in_executor(write)
+        return CommandReturn(0, ["built thing\n"])
+
+    with (
+        patch.object(DockerSandboxNetwork, "run") as namespace_run,
+        patch.object(DockerSandboxNetwork, "stop") as namespace_stop,
+        patch.object(DockerSandboxBuilder, "build", side_effect=build),
+        patch.object(DockerSandbox, "is_running", return_value=False),
+    ):
+        installation = await coresys.sandboxes.install(
+            "thing", "box", "none", [], repository=REPOSITORY, ref=REF
+        )
+
+    namespace_run.assert_called_once()
+    # A sandbox without network gets its namespace only for the build
+    namespace_stop.assert_called_once()
+    assert builds[0]["namespace"] == "sandbox_box_net"
+    assert json.loads(builds[0]["plan"]) == [
+        {
+            "installation_id": installation["installation_id"],
+            "domain": "thing",
+            "repository": REPOSITORY,
+            "ref": REF,
+        }
+    ]
+    assert installation | {"installation_id": ANY} == {
+        "installation_id": ANY,
+        "domain": "thing",
+        "name": "Thing",
+        "version": "1.2.3",
+        "grants": [],
+        "source": "git",
+        "repository": REPOSITORY,
+        "ref": REF,
+    }
+    assert (coresys.sandboxes.path / "deps" / "box" / "manifests.json").exists()
+    assert not (coresys.sandboxes.path / "deps" / "box.new").exists()
+
+
+@pytest.mark.real_build
+@pytest.mark.usefixtures("tmp_supervisor_data", "path_extern", "core_installed")
+async def test_failed_build_records_nothing(coresys: CoreSys):
+    """Test an integration that does not build is not recorded, nor its sandbox."""
+    with (
+        patch.object(DockerSandboxNetwork, "run"),
+        patch.object(DockerSandboxNetwork, "stop"),
+        patch.object(
+            DockerSandboxBuilder,
+            "build",
+            return_value=CommandReturn(1, ["fatal: repository not found\n"]),
+        ),
+        patch.object(DockerSandbox, "is_running", return_value=False),
+        pytest.raises(SandboxError, match="repository not found"),
+    ):
+        await coresys.sandboxes.install(
+            "thing", "box", "none", [], repository=REPOSITORY, ref=REF
+        )
+
+    assert coresys.sandboxes.installations == []
+    assert coresys.sandboxes.sandboxes == []
+    assert not (coresys.sandboxes.path / "deps" / "box.new").exists()
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "path_extern", "core_installed")
+async def test_guest_mounts_build_read_only(
+    coresys: CoreSys, container: DockerContainer
+):
+    """Test the guest imports the build's packages and code, read-only."""
+    installation = await coresys.sandboxes.install(
+        "thing", "box", "none", [], repository=REPOSITORY, ref=REF
+    )
+
+    with patch.object(
+        DockerAPI, "run", return_value=container.show.return_value
+    ) as docker_run:
+        await coresys.sandboxes.start("box")
+
+    kwargs = docker_run.call_args.kwargs
+    assert kwargs["environment"]["PYTHONPATH"] == "/deps"
+    assert kwargs["mounts"][2:] == [
+        DockerMount(
+            type=MountType.BIND,
+            source="/mnt/data/supervisor/sandbox/deps/box/site-packages",
+            target="/deps",
+            read_only=True,
+        ),
+        DockerMount(
+            type=MountType.BIND,
+            source=f"/mnt/data/supervisor/sandbox/deps/box/code/{installation['installation_id']}/thing",
+            target="/config/custom_components/thing",
+            read_only=True,
+        ),
+    ]

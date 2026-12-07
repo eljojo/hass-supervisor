@@ -251,6 +251,7 @@ filterwarnings = [
 ]
 markers = [
   "no_mock_init_websession: disable the autouse mock of init_websession for this test",
+  "real_build: run a sandbox build instead of the stand-in for this test",
 ]
 
 [tool.ruff]

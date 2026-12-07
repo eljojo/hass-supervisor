@@ -19,6 +19,10 @@ ENV_CORE_SANDBOX_ROOT = "HASS_SANDBOX_ROOT"
 SOCK_DIR = "sock"
 NETWORK_DIR = "network"
 GUESTS_DIR = "guests"
+# deps/<id>: what the builder made for a sandbox, its members' code and packages; read-only
+# in the guest. tmp/<id>: the builder's scratch space, on disk since wheels can be large.
+DEPS_DIR = "deps"
+TMP_DIR = "tmp"
 
 GUEST_USER = 1000
 GUEST_GROUP = 100
@@ -36,9 +40,13 @@ ATTR_NETWORK = "network"
 ATTR_LAN_ALLOW = "lan_allow"
 ATTR_SANDBOX = "sandbox"
 ATTR_STATE = "state"
+ATTR_REPOSITORY = "repository"
+ATTR_REF = "ref"
 
 # A core integration, whose code comes with core's image.
 SOURCE_CORE = "core"
+# A Marketplace integration: a repository at a recorded commit.
+SOURCE_GIT = "git"
 # No network at all.
 NETWORK_NONE = "none"
 # The internet, never a private address (egress.py).
