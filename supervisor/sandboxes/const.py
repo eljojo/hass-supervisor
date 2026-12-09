@@ -43,6 +43,7 @@ ATTR_STATE = "state"
 ATTR_REPOSITORY = "repository"
 ATTR_REF = "ref"
 ATTR_ALLOW = "allow"
+ATTR_MEMORY = "memory"
 
 # A core integration, whose code comes with core's image.
 SOURCE_CORE = "core"

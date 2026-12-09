@@ -60,6 +60,24 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 GUEST_CONFIGURATION = "homeassistant:\n  name: Satellite\n"
 # The end of a failed build's log that reaches core.
 BUILD_LOG_TAIL = 20
+# A new sandbox's guest uses about 130 MiB (measured on x86_64); with a margin.
+SANDBOX_MEMORY = 192 * 1024 * 1024
+# What a new sandbox must leave the host, whatever core decided: below it, none is created.
+MEMORY_FLOOR = 256 * 1024 * 1024
+
+
+def read_memory() -> dict[str, int]:
+    """Return the host's total and available memory in bytes.
+
+    /proc/meminfo is not namespaced, so the Supervisor's container reads the host's.
+    Must be run in executor.
+    """
+    values: dict[str, int] = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        key, _, rest = line.partition(":")
+        if key in ("MemTotal", "MemAvailable"):
+            values[key] = int(rest.split()[0]) * 1024
+    return {"total": values["MemTotal"], "available": values["MemAvailable"]}
 
 
 class Sandboxes(CoreSysAttributes, FileConfiguration):
@@ -102,6 +120,10 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
             for item in self.installations
             if item[ATTR_INSTALLATION_ID] in sandbox[ATTR_INSTALLATIONS]
         ]
+
+    async def memory(self) -> dict[str, int]:
+        """Return the host's total and available memory in bytes."""
+        return await self.sys_run_in_executor(read_memory)
 
     def guest(self, sandbox_id: str) -> DockerSandbox:
         """Return the guest container of a sandbox."""
@@ -326,6 +348,14 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         self._require_core()
         if any(item[ATTR_DOMAIN] == domain for item in self.installations):
             raise SandboxError(f"{domain} is already sandboxed", _LOGGER.error)
+        if not any(s[ATTR_ID] == sandbox_id for s in self.sandboxes):
+            memory = await self.memory()
+            if memory["available"] - SANDBOX_MEMORY < MEMORY_FLOOR:
+                raise SandboxError(
+                    f"Not enough memory for another sandbox:"
+                    f" {memory['available'] // 2**20} MiB available",
+                    _LOGGER.error,
+                )
         allow = allow or []
         if allow and network != NETWORK_LAN:
             raise SandboxError(

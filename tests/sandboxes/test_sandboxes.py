@@ -4,7 +4,7 @@ from ipaddress import IPv4Address
 import json
 from pathlib import Path
 import re
-from unittest.mock import ANY, PropertyMock, patch
+from unittest.mock import ANY, MagicMock, PropertyMock, patch
 
 from aiodocker.containers import DockerContainer
 from awesomeversion import AwesomeVersion
@@ -41,6 +41,16 @@ def fixture_no_build(request: pytest.FixtureRequest):
         patch.object(DockerSandbox, "is_running", return_value=False),
     ):
         yield
+
+
+@pytest.fixture(autouse=True)
+def fixture_memory(request: pytest.FixtureRequest):
+    """Give the host ample memory, unless a test sets its own."""
+    with patch(
+        "supervisor.sandboxes.read_memory",
+        return_value={"total": 4 * 2**30, "available": 3 * 2**30},
+    ) as memory:
+        yield memory
 
 
 @pytest.fixture(name="core_installed")
@@ -505,3 +515,22 @@ async def test_install_refuses_allow(
         await coresys.sandboxes.install("onkyo", "box", network, [], allow=allow)
 
     assert coresys.sandboxes.sandboxes == []
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "core_installed")
+async def test_no_new_sandbox_without_memory(
+    coresys: CoreSys, fixture_memory: MagicMock
+):
+    """Test a new sandbox is refused when the host would be left almost no memory.
+
+    An integration placed in an existing sandbox adds no process, so it is accepted.
+    """
+    await coresys.sandboxes.install("random", "box", "none", [])
+    fixture_memory.return_value = {"total": 4 * 2**30, "available": 400 * 2**20}
+
+    with pytest.raises(SandboxError, match="Not enough memory"):
+        await coresys.sandboxes.install("met", "other", "none", [])
+    await coresys.sandboxes.install("met", "box", "none", [])
+
+    assert [s["id"] for s in coresys.sandboxes.sandboxes] == ["box"]
+    assert len(coresys.sandboxes.installations) == 2

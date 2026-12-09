@@ -11,6 +11,7 @@ from ..sandboxes.const import (
     ATTR_GRANTS,
     ATTR_ID,
     ATTR_INSTALLATIONS,
+    ATTR_MEMORY,
     ATTR_NAME,
     ATTR_NETWORK,
     ATTR_REF,
@@ -41,6 +42,8 @@ class APISandboxes(CoreSysAttributes):
                 for sandbox in self.sys_sandboxes.sandboxes
             ],
             ATTR_INSTALLATIONS: self.sys_sandboxes.installations,
+            # Core decides from it whether integrations get sandboxes of their own.
+            ATTR_MEMORY: await self.sys_sandboxes.memory(),
         }
 
     @api_process

@@ -34,6 +34,16 @@ def fixture_no_build(request: pytest.FixtureRequest):
         yield
 
 
+@pytest.fixture(autouse=True)
+def fixture_memory(request: pytest.FixtureRequest):
+    """Give the host ample memory, unless a test sets its own."""
+    with patch(
+        "supervisor.sandboxes.read_memory",
+        return_value={"total": 4 * 2**30, "available": 3 * 2**30},
+    ) as memory:
+        yield memory
+
+
 @pytest.fixture(name="core_installed")
 def fixture_core_installed(coresys: CoreSys) -> None:
     """Have a core release installed, whose image sandboxes run."""
@@ -59,6 +69,7 @@ async def test_api_install_info_remove(api_client: TestClient, coresys: CoreSys)
     assert data["installations"] == [installation]
     assert data["sandboxes"][0]["id"] == "box"
     assert data["sandboxes"][0]["state"] == "stopped"
+    assert data["memory"] == {"total": 4 * 2**30, "available": 3 * 2**30}
 
     with patch.object(DockerSandbox, "stop"):
         resp = await api_client.delete(
