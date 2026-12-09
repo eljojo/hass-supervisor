@@ -3,8 +3,9 @@
 import asyncio
 from contextlib import suppress
 from http import HTTPStatus
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv4Network
 import logging
+from pathlib import Path
 
 import aiodocker
 
@@ -12,6 +13,7 @@ from ..coresys import CoreSys
 from ..exceptions import DockerError, DockerJobError
 from ..jobs.const import JobConcurrency
 from ..jobs.decorator import Job
+from ..sandboxes import netns
 from ..sandboxes.build import BUILD_SCRIPT
 from ..sandboxes.const import (
     DEPS_DIR,
@@ -23,7 +25,14 @@ from ..sandboxes.const import (
     SOCK_DIR,
     TMP_DIR,
 )
-from ..sandboxes.egress import GRANT_AGENT, NEVER_NETWORKS, TABLE, egress_rules
+from ..sandboxes.egress import (
+    BUILDER_UID,
+    LOCAL_GRANTED,
+    TABLE,
+    Access,
+    egress_rules,
+    never_networks,
+)
 from .const import LABEL_MANAGED, Capabilities, DockerMount, MountType
 from .interface import CommandReturn, DockerInterface
 from .utils import split_image_tag
@@ -33,6 +42,8 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 SANDBOX_DOCKER_NAME = "sandbox_{sandbox_id}"
 SANDBOX_NETWORK_NAME = "sandbox_{sandbox_id}_net"
 SANDBOX_BUILDER_NAME = "sandbox_{sandbox_id}_build"
+# Run as the namespace's program; plain standard library, so any Python runs it.
+NETNS_SOURCE = Path(netns.__file__).read_text(encoding="utf-8")
 BUILDER_PIDS_LIMIT = 512
 BUILDER_MEMORY = 1024 * 1024 * 1024
 PIDS_LIMIT = 256
@@ -120,38 +131,18 @@ class DockerSandboxNetwork(DockerInterface):
     )
     async def run(
         self,
-        lan: bool = False,
-        allow: list[IPv4Address] | None = None,
+        access: Access,
         host: list[IPv4Address] | None = None,
+        local_networks: list[IPv4Network] | None = None,
     ) -> None:
         """Hold the namespace and load the policy; return once it is in place.
 
-        With `lan`, the addresses in `allow` are let through, and an agent applies the
-        grants core writes; `host` are the host's own addresses, which nothing reaches.
+        `host` are the host's own addresses, which nothing reaches; `local_networks` the
+        subnets of its interfaces, which local "all" opens. Then the namespace's program
+        (netns.py) forwards the guest's DNS, applies the owner's grants, and reports.
         """
         await self._ensure_network()
         host = host or []
-        never = ",".join(
-            [*(str(net) for net in NEVER_NETWORKS), *(f"{ip}/32" for ip in host)]
-        )
-        then = 'python3 -c "$GRANT_AGENT"' if lan else "sleep infinity"
-        mounts = (
-            [
-                DockerMount(
-                    type=MountType.BIND,
-                    source=(
-                        self.sys_config.path_extern_supervisor
-                        / SANDBOX_DATA
-                        / NETWORK_DIR
-                        / self.sandbox_id
-                    ).as_posix(),
-                    target="/net",
-                    read_only=False,
-                )
-            ]
-            if lan
-            else None
-        )
         await self._run(
             tag=self._supervisor_image[1],
             name=self.name,
@@ -167,16 +158,31 @@ class DockerSandboxNetwork(DockerInterface):
             security_opt=self.security_opt,
             pids_limit=16,
             memory=64 * 1024 * 1024,
-            mounts=mounts,
+            mounts=[
+                DockerMount(
+                    type=MountType.BIND,
+                    source=(
+                        self.sys_config.path_extern_supervisor
+                        / SANDBOX_DATA
+                        / NETWORK_DIR
+                        / self.sandbox_id
+                    ).as_posix(),
+                    target="/net",
+                    read_only=False,
+                )
+            ],
             environment={
-                "EGRESS_RULES": egress_rules(host, (allow or []) if lan else []),
-                "GRANT_AGENT": GRANT_AGENT,
-                "NEVER": never,
+                "EGRESS_RULES": egress_rules(access, host, local_networks or []),
+                "NETNS": NETNS_SOURCE,
+                "INTERNET": access.internet,
+                "HOSTS": ",".join(access.hosts),
+                "GRANTS": "1" if access.local == LOCAL_GRANTED else "0",
+                "NEVER": ",".join(never_networks(host)),
             },
             entrypoint=[
                 "sh",
                 "-c",
-                f'printf "%s" "$EGRESS_RULES" | nft -f - && exec {then}',
+                'printf "%s" "$EGRESS_RULES" | nft -f - && exec python3 -c "$NETNS"',
             ],
         )
         for _ in range(POLICY_CHECKS):
@@ -357,7 +363,8 @@ class DockerSandboxBuilder(DockerInterface):
             skip_cidfile=True,
             dns=False,
             network_mode=f"container:{namespace}",
-            user=f"{GUEST_USER}:{GUEST_GROUP}",
+            # Its own user: the policy gives it the internet, whatever the guest may reach.
+            user=f"{BUILDER_UID}:{GUEST_GROUP}",
             read_only=True,
             cap_drop=[Capabilities.ALL],
             security_opt=self.security_opt,

@@ -44,6 +44,9 @@ ATTR_REPOSITORY = "repository"
 ATTR_REF = "ref"
 ATTR_ALLOW = "allow"
 ATTR_MEMORY = "memory"
+ATTR_INTERNET = "internet"
+ATTR_LOCAL = "local"
+ATTR_HOSTS = "hosts"
 
 # A core integration, whose code comes with core's image.
 SOURCE_CORE = "core"

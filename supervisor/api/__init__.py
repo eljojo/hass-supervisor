@@ -527,6 +527,7 @@ class RestAPI(CoreSysAttributes):
                 ),
                 web.post("/sandboxes/{sandbox}/start", api_sandboxes.start),
                 web.post("/sandboxes/{sandbox}/stop", api_sandboxes.stop),
+                web.post("/sandboxes/{sandbox}/access", api_sandboxes.access),
             ]
         )
 

@@ -9,8 +9,11 @@ from ..sandboxes.const import (
     ATTR_ALLOW,
     ATTR_DOMAIN,
     ATTR_GRANTS,
+    ATTR_HOSTS,
     ATTR_ID,
     ATTR_INSTALLATIONS,
+    ATTR_INTERNET,
+    ATTR_LOCAL,
     ATTR_MEMORY,
     ATTR_NAME,
     ATTR_NETWORK,
@@ -20,7 +23,7 @@ from ..sandboxes.const import (
     ATTR_SANDBOXES,
     ATTR_STATE,
 )
-from ..sandboxes.validate import SCHEMA_INSTALL
+from ..sandboxes.validate import SCHEMA_ACCESS, SCHEMA_INSTALL
 from .utils import api_process, api_validate, require_home_assistant
 
 
@@ -60,6 +63,21 @@ class APISandboxes(CoreSysAttributes):
             body.get(ATTR_REPOSITORY),
             body.get(ATTR_REF),
             body[ATTR_ALLOW],
+            body.get(ATTR_INTERNET),
+            body.get(ATTR_LOCAL),
+            body[ATTR_HOSTS],
+        )
+
+    @api_process
+    @require_home_assistant
+    async def access(self, request: web.Request) -> None:
+        """Change what a sandbox may reach."""
+        body = await api_validate(SCHEMA_ACCESS, request)
+        await self.sys_sandboxes.set_access(
+            request.match_info["sandbox"],
+            body.get(ATTR_INTERNET),
+            body.get(ATTR_LOCAL),
+            body.get(ATTR_HOSTS),
         )
 
     @api_process

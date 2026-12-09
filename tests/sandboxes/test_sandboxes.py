@@ -21,6 +21,7 @@ from supervisor.docker.sandbox import (
 from supervisor.exceptions import DockerError, SandboxError, SandboxNotFound
 from supervisor.homeassistant.const import LANDINGPAGE
 from supervisor.sandboxes import Sandboxes
+from supervisor.sandboxes.validate import SCHEMA_SANDBOX_RECORD
 
 
 @pytest.fixture(autouse=True)
@@ -77,6 +78,9 @@ async def test_install_places_core_integration(coresys: CoreSys):
         {
             "id": "box",
             "network": "none",
+            "internet": "none",
+            "local": "none",
+            "hosts": [],
             "lan_allow": [],
             "installations": [installation["installation_id"]],
         }
@@ -197,6 +201,9 @@ async def test_record_is_core_format(coresys: CoreSys, tmp_path: Path):
             {
                 "id": "box",
                 "network": "none",
+                "internet": "none",
+                "local": "none",
+                "hosts": [],
                 "lan_allow": [],
                 "installations": [ANY],
             }
@@ -263,7 +270,15 @@ async def test_internet_sandbox_loads_policy_before_guest(
     assert namespace["cap_drop"] == [Capabilities.ALL]
     assert namespace["cap_add"] == [Capabilities.NET_ADMIN]
     assert namespace["read_only"] is True
-    assert namespace["mounts"] is None
+    assert namespace["mounts"] == [
+        DockerMount(
+            type=MountType.BIND,
+            source="/mnt/data/supervisor/sandbox/network/box",
+            target="/net",
+            read_only=False,
+        )
+    ]
+    assert namespace["entrypoint"][-1].endswith('exec python3 -c "$NETNS"')
     assert (
         "reject with icmpx admin-prohibited" in namespace["environment"]["EGRESS_RULES"]
     )
@@ -445,7 +460,7 @@ async def test_lan_sandbox_runs_grant_agent(
         await coresys.sandboxes.start("box")
 
     namespace = run.call_args_list[0].kwargs
-    assert 'python3 -c "$GRANT_AGENT"' in namespace["entrypoint"][-1]
+    assert namespace["environment"]["GRANTS"] == "1"
     # Docker refuses a bind mount whose source is missing
     assert (coresys.sandboxes.path / "network" / "box").is_dir()
     assert namespace["mounts"] == [
@@ -458,7 +473,7 @@ async def test_lan_sandbox_runs_grant_agent(
     ]
     assert namespace["environment"]["NEVER"] == "172.16.0.0/12,192.168.1.10/32"
     rules = namespace["environment"]["EGRESS_RULES"]
-    assert "elements = { 172.16.0.0/12, 192.168.1.10 }" in rules
+    assert "elements = { 172.16.0.0/12, 192.168.1.10/32 }" in rules
     assert "    ip daddr 192.168.1.50 accept\n" in rules
     # Core and the host are refused before any address the owner allowed
     assert rules.index("ip daddr @never reject") < rules.index("192.168.1.50 accept")
@@ -467,10 +482,10 @@ async def test_lan_sandbox_runs_grant_agent(
 @pytest.mark.usefixtures(
     "tmp_supervisor_data", "path_extern", "core_installed", "supervisor_image"
 )
-async def test_internet_sandbox_has_no_agent(
+async def test_internet_sandbox_applies_no_grants(
     coresys: CoreSys, container: DockerContainer
 ):
-    """Test only a lan sandbox gets the grant agent and the grants folder."""
+    """Test a sandbox with no local access applies no grants and allows no address."""
     await coresys.sandboxes.install("feedreader", "box", "internet", [])
 
     with (
@@ -486,8 +501,8 @@ async def test_internet_sandbox_has_no_agent(
         await coresys.sandboxes.start("box")
 
     namespace = run.call_args_list[0].kwargs
-    assert namespace["entrypoint"][-1].endswith("exec sleep infinity")
-    assert namespace["mounts"] is None
+    assert namespace["environment"]["GRANTS"] == "0"
+    assert namespace["environment"]["INTERNET"] == "all"
     assert not re.search(
         r"ip daddr [0-9.]+ accept", namespace["environment"]["EGRESS_RULES"]
     )
@@ -499,7 +514,9 @@ async def test_internet_sandbox_has_no_agent(
     [
         pytest.param("lan", ["192.168.1.10"], "never reaches", id="the host"),
         pytest.param("lan", ["172.30.32.1"], "never reaches", id="hassio network"),
-        pytest.param("internet", ["192.168.1.50"], "Only a sandbox", id="not lan"),
+        pytest.param(
+            "internet", ["192.168.1.50"], "Only a sandbox", id="no local access"
+        ),
     ],
 )
 async def test_install_refuses_allow(
@@ -534,3 +551,70 @@ async def test_no_new_sandbox_without_memory(
 
     assert [s["id"] for s in coresys.sandboxes.sandboxes] == ["box"]
     assert len(coresys.sandboxes.installations) == 2
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "core_installed")
+async def test_install_with_named_hosts(coresys: CoreSys):
+    """Test a sandbox limited to named hosts records them; others refuse a list."""
+    await coresys.sandboxes.install(
+        "feedreader",
+        "box",
+        "none",
+        [],
+        internet="hosts",
+        hosts=["www.home-assistant.io", "*.example.com"],
+    )
+    (sandbox,) = coresys.sandboxes.sandboxes
+    assert (sandbox["internet"], sandbox["local"], sandbox["network"]) == (
+        "hosts",
+        "none",
+        "internet",
+    )
+    assert sandbox["hosts"] == ["*.example.com", "www.home-assistant.io"]
+
+    with pytest.raises(SandboxError, match="limited to named hosts"):
+        await coresys.sandboxes.install(
+            "met", "other", "internet", [], hosts=["api.met.no"]
+        )
+
+
+@pytest.mark.usefixtures("tmp_supervisor_data", "core_installed")
+async def test_set_access(coresys: CoreSys):
+    """Test core narrows a sandbox's access; a running guest restarts under it."""
+    await coresys.sandboxes.install("feedreader", "box", "internet", [])
+
+    with (
+        patch.object(DockerSandbox, "is_running", return_value=True),
+        patch.object(Sandboxes, "_stop") as stop,
+        patch.object(Sandboxes, "start") as start,
+    ):
+        await coresys.sandboxes.set_access(
+            "box", internet="hosts", hosts=["www.home-assistant.io"]
+        )
+
+    (sandbox,) = coresys.sandboxes.sandboxes
+    assert (sandbox["internet"], sandbox["hosts"], sandbox["local"]) == (
+        "hosts",
+        ["www.home-assistant.io"],
+        "none",
+    )
+    stop.assert_called_once_with("box")
+    start.assert_called_once_with("box")
+
+    # Back to the whole internet: no list of hosts is kept
+    with patch.object(DockerSandbox, "is_running", return_value=False):
+        await coresys.sandboxes.set_access("box", internet="all")
+    assert (sandbox["internet"], sandbox["hosts"]) == ("all", [])
+
+
+def test_old_record_reads_as_access():
+    """Test a sandbox recorded with only a network shorthand gets its access."""
+    record = SCHEMA_SANDBOX_RECORD(
+        {"sandboxes": [{"id": "box", "network": "lan", "installations": []}]}
+    )
+    (sandbox,) = record["sandboxes"]
+    assert (sandbox["internet"], sandbox["local"], sandbox["hosts"]) == (
+        "all",
+        "granted",
+        [],
+    )

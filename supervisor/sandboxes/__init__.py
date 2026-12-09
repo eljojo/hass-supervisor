@@ -7,7 +7,7 @@ data file, which core reads at boot from its read-only mount of the sandbox fold
 
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
-from ipaddress import IPv4Address, IPv4Interface
+from ipaddress import IPv4Address, IPv4Interface, IPv4Network
 import json
 import logging
 import os
@@ -27,10 +27,13 @@ from .build import RELEASE_HOLD_DAYS
 from .const import (
     ATTR_DOMAIN,
     ATTR_GRANTS,
+    ATTR_HOSTS,
     ATTR_ID,
     ATTR_INSTALLATION_ID,
     ATTR_INSTALLATIONS,
+    ATTR_INTERNET,
     ATTR_LAN_ALLOW,
+    ATTR_LOCAL,
     ATTR_NAME,
     ATTR_NETWORK,
     ATTR_REF,
@@ -44,7 +47,6 @@ from .const import (
     GUEST_USER,
     GUESTS_DIR,
     NETWORK_DIR,
-    NETWORK_LAN,
     NETWORK_NONE,
     SANDBOX_DATA,
     SOCK_DIR,
@@ -52,8 +54,14 @@ from .const import (
     SOURCE_GIT,
     TMP_DIR,
 )
-from .egress import is_never
-from .validate import SCHEMA_BUILT, SCHEMA_SANDBOX_RECORD
+from .egress import BUILDER_UID, INTERNET_HOSTS, LOCAL_GRANTED, is_never
+from .validate import (
+    SCHEMA_BUILT,
+    SCHEMA_SANDBOX_RECORD,
+    SHORTHANDS,
+    network_shorthand,
+    sandbox_access,
+)
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -144,15 +152,24 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         return self._builders[sandbox_id]
 
     @property
-    def _host_addresses(self) -> list[IPv4Address]:
-        """Return the host's own IPv4 addresses, where core listens too."""
+    def _host_interfaces(self) -> list[IPv4Interface]:
         return [
-            address.ip
+            address
             for interface in self.sys_host.network.interfaces
             if interface.ipv4
             for address in interface.ipv4.address
             if isinstance(address, IPv4Interface)
         ]
+
+    @property
+    def _host_addresses(self) -> list[IPv4Address]:
+        """Return the host's own IPv4 addresses, where core listens too."""
+        return [address.ip for address in self._host_interfaces]
+
+    @property
+    def _local_networks(self) -> list[IPv4Network]:
+        """Return the subnets of the host's interfaces: the owner's local network."""
+        return [address.network for address in self._host_interfaces]
 
     @property
     def _core_installed(self) -> bool:
@@ -217,13 +234,9 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         self._require_core()
         await self.sys_run_in_executor(self._prepare, [sandbox_id])
         network_mode = NETWORK_NONE
-        if sandbox[ATTR_NETWORK] != NETWORK_NONE:
+        if (access := sandbox_access(sandbox)).any:
             network = self.network(sandbox_id)
-            await network.run(
-                lan=sandbox[ATTR_NETWORK] == NETWORK_LAN,
-                allow=[IPv4Address(ip) for ip in sandbox[ATTR_LAN_ALLOW]],
-                host=self._host_addresses,
-            )
+            await network.run(access, self._host_addresses, self._local_networks)
             network_mode = f"container:{network.name}"
         guest = self.guest(sandbox_id)
         guest.code = {
@@ -259,7 +272,8 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         ):
             shutil.rmtree(path, ignore_errors=True)
             path.mkdir(parents=True)
-            os.chown(path, GUEST_USER, GUEST_GROUP)
+            # The builder runs as its own user; the guest reads what it made by group.
+            os.chown(path, BUILDER_UID, GUEST_GROUP)
 
     def _finish_build(self, sandbox_id: str, succeeded: bool) -> Any:
         """Swap a successful build in for the previous one; return its manifests.
@@ -304,13 +318,15 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         # whatever network the guest has.
         network = self.network(sandbox_id)
         guest_running = await self.guest(sandbox_id).is_running()
-        await network.run()
+        await network.run(
+            sandbox_access(sandbox), self._host_addresses, self._local_networks
+        )
         try:
             result = await self.builder(sandbox_id).build(
                 network.name, f"{sandbox_id}.new", json.dumps(plan), cutoff
             )
         finally:
-            if sandbox[ATTR_NETWORK] == NETWORK_NONE or not guest_running:
+            if not sandbox_access(sandbox).any or not guest_running:
                 await network.stop()
         manifests = await self.sys_run_in_executor(
             self._finish_build, sandbox_id, result.exit_code == 0
@@ -338,6 +354,9 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         repository: str | None = None,
         ref: str | None = None,
         allow: list[str] | None = None,
+        internet: str | None = None,
+        local: str | None = None,
+        hosts: list[str] | None = None,
     ) -> dict[str, Any]:
         """Place an integration in a sandbox, creating the sandbox if needed, and build it.
 
@@ -357,9 +376,18 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
                     _LOGGER.error,
                 )
         allow = allow or []
-        if allow and network != NETWORK_LAN:
+        hosts = sorted(set(hosts or []))
+        shorthand_internet, shorthand_local = SHORTHANDS[network]
+        internet = internet or shorthand_internet
+        local = local or shorthand_local
+        if allow and local != LOCAL_GRANTED:
             raise SandboxError(
-                "Only a sandbox with network lan reaches private addresses",
+                "Only a sandbox with granted local access reaches given addresses",
+                _LOGGER.error,
+            )
+        if hosts and internet != INTERNET_HOSTS:
+            raise SandboxError(
+                "Only a sandbox limited to named hosts takes a list of them",
                 _LOGGER.error,
             )
         host = self._host_addresses
@@ -371,12 +399,13 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
             )
         sandbox = next((s for s in self.sandboxes if s[ATTR_ID] == sandbox_id), None)
         if sandbox is not None and (
-            sandbox[ATTR_NETWORK] != network
+            (sandbox[ATTR_INTERNET], sandbox[ATTR_LOCAL]) != (internet, local)
+            or (hosts and hosts != sandbox[ATTR_HOSTS])
             or (allow and sorted(allow) != sorted(sandbox[ATTR_LAN_ALLOW]))
         ):
             raise SandboxError(
-                f"Sandbox {sandbox_id} has network {sandbox[ATTR_NETWORK]}; every"
-                " integration in it shares it",
+                f"Sandbox {sandbox_id} has other access; every integration in it"
+                " shares it",
                 _LOGGER.error,
             )
         installation: dict[str, Any] = {
@@ -398,7 +427,10 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         if sandbox is None:
             sandbox = {
                 ATTR_ID: sandbox_id,
-                ATTR_NETWORK: network,
+                ATTR_NETWORK: network_shorthand(internet, local),
+                ATTR_INTERNET: internet,
+                ATTR_LOCAL: local,
+                ATTR_HOSTS: hosts,
                 ATTR_LAN_ALLOW: sorted(set(allow)),
                 ATTR_INSTALLATIONS: [],
             }
@@ -422,6 +454,38 @@ class Sandboxes(CoreSysAttributes, FileConfiguration):
         _LOGGER.info("Placed %s in sandbox %s", domain, sandbox_id)
         await self._restart_if_running(sandbox_id)
         return installation
+
+    async def set_access(
+        self,
+        sandbox_id: str,
+        internet: str | None = None,
+        local: str | None = None,
+        hosts: list[str] | None = None,
+    ) -> None:
+        """Change what a sandbox may reach; a running one restarts under the new policy."""
+        sandbox = self.get(sandbox_id)
+        internet = internet or sandbox[ATTR_INTERNET]
+        local = local or sandbox[ATTR_LOCAL]
+        hosts = sorted(set(hosts)) if hosts is not None else sandbox[ATTR_HOSTS]
+        if internet != INTERNET_HOSTS:
+            hosts = []
+        sandbox |= {
+            ATTR_INTERNET: internet,
+            ATTR_LOCAL: local,
+            ATTR_HOSTS: hosts,
+            ATTR_NETWORK: network_shorthand(internet, local),
+        }
+        await self.save_data()
+        _LOGGER.info(
+            "Sandbox %s now reaches internet %s%s, local %s",
+            sandbox_id,
+            internet,
+            f" ({', '.join(hosts)})" if hosts else "",
+            local,
+        )
+        if await self.guest(sandbox_id).is_running():
+            await self._stop(sandbox_id)
+            await self.start(sandbox_id)
 
     async def remove(self, installation_id: str) -> None:
         """Remove an installation; a sandbox left empty is stopped and removed."""
